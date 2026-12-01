@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pymysql
 
-from python.common import NAMES, PORT_BASE, ROOT, database, execute, initialize, password_hash
+from python.common import NAMES, PORT_BASE, ROOT, database, ensure_jwt_keys, execute, initialize, password_hash
 
 MEMBERS = {"1": NAMES[:2], "2": NAMES[2:4], "3": NAMES[4:]}
 
@@ -30,12 +30,13 @@ def php_executable():
 def command(name, setup=False):
     if name not in NAMES:
         raise ValueError("Service không hợp lệ")
+    host = os.getenv("HOST", "127.0.0.1")
     port = int(os.getenv("PORT_BASE", "8001")) + NAMES.index(name)
     if name in MEMBERS["1"]:
         if setup:
             raise ValueError("Setup Python bằng initialize")
         return [sys.executable, "-m", "uvicorn", f"python.{name}.main:app",
-                "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"]
+                "--host", host, "--port", str(port), "--log-level", "warning"]
     if name in MEMBERS["2"]:
         node = shutil.which("node")
         if not node:
@@ -44,7 +45,7 @@ def command(name, setup=False):
     else:
         router = str(ROOT / "php" / name / "index.php")
         result = [php_executable(), router] if setup else [php_executable(), "-d", "date.timezone=Asia/Ho_Chi_Minh",
-                    "-S", f"127.0.0.1:{port}", router]
+                    "-S", f"{host}:{port}", router]
     return result + (["--setup"] if setup else [])
 
 
@@ -60,10 +61,12 @@ def frontend_command():
     entry = ROOT / "template" / "node_modules" / "next" / "dist" / "bin" / "next"
     if not node or not entry.is_file():
         raise SystemExit("Thiếu frontend. Chạy: npx.cmd --yes pnpm@10.32.1 --dir template install --frozen-lockfile")
-    return [node, str(entry), "dev", "--hostname", "127.0.0.1", "--port", os.getenv("FRONTEND_PORT", "3000")]
+    host = os.getenv("HOST", "127.0.0.1")
+    return [node, str(entry), "dev", "--hostname", host, "--port", os.getenv("FRONTEND_PORT", "3000")]
 
 
 def check_ports(names, include_ui):
+    host = os.getenv("HOST", "127.0.0.1")
     ports = [(name, PORT_BASE + NAMES.index(name)) for name in names]
     if include_ui:
         try:
@@ -82,7 +85,7 @@ def check_ports(names, include_ui):
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             try:
-                probe.bind(("127.0.0.1", port))
+                probe.bind((host, port))
             except OSError:
                 occupied.append(f"{name}: {port}")
     if occupied:
@@ -124,6 +127,7 @@ def main():
     args = parser.parse_args()
     names = [args.service] if args.service else MEMBERS[args.member] if args.member else NAMES
     if args.setup or args.create_admin:
+        ensure_jwt_keys()
         for name in NAMES if args.create_admin else names:
             if name in MEMBERS["1"]:
                 app = importlib.import_module(f"python.{name}.main").app
@@ -144,7 +148,7 @@ def main():
                     print("Admin đã tồn tại; giữ nguyên mật khẩu.")
                 else:
                     execute(db, "INSERT INTO users(email,name,password,role) VALUES(%s,%s,%s,'admin')", (
-                        payload.email, payload.name, password_hash(payload.password)))
+                        str(payload.email).lower(), payload.name, password_hash(payload.password)))
                     print("Đã tạo admin. Dùng tài khoản này đăng nhập tại từng service.")
         return
 
@@ -158,6 +162,7 @@ def main():
             execute(db, "SELECT 1")
     except pymysql.MySQLError:
         raise SystemExit("Chưa kết nối được MySQL. Bật MySQL trong XAMPP và kiểm tra config.local.json rồi chạy lại.") from None
+    ensure_jwt_keys()
     key_file = ROOT / "data" / "internal.key"
     key_file.parent.mkdir(exist_ok=True)
     if not key_file.exists():
@@ -171,18 +176,20 @@ def main():
     for name in names:
         if name in MEMBERS["3"]:
             subprocess.run(command(name, setup=True), cwd=ROOT, check=True)
+    host = os.getenv("HOST", "127.0.0.1")
+    connect_host = "127.0.0.1" if host == "0.0.0.0" else host
     processes = []
     try:
         if admin:
             processes.append(subprocess.Popen(admin, cwd=ROOT))
-            print(f"admin: http://127.0.0.1:{os.getenv('ADMIN_PORT', '8090')}/admin", flush=True)
+            print(f"admin: http://{connect_host}:{os.getenv('ADMIN_PORT', '8090')}/admin", flush=True)
         for name, service_command in commands:
             port = PORT_BASE + NAMES.index(name)
             processes.append(subprocess.Popen(service_command, cwd=ROOT))
-            print(f"{name}: http://127.0.0.1:{port}/admin", flush=True)
+            print(f"{name}: http://{connect_host}:{port}/admin", flush=True)
         if frontend:
             processes.append(subprocess.Popen(frontend, cwd=ROOT / "template"))
-            print(f"user: http://127.0.0.1:{os.getenv('FRONTEND_PORT', '3000')}", flush=True)
+            print(f"user: http://{connect_host}:{os.getenv('FRONTEND_PORT', '3000')}", flush=True)
         print("Ctrl+C để dừng. Runner kiểm tra cảnh báo/lịch nhắc của phần đang chạy mỗi 30 giây.", flush=True)
         next_check = time.monotonic() + 5
         with httpx.Client(timeout=15, trust_env=False) as client:
@@ -193,7 +200,7 @@ def main():
                             continue
                         port = PORT_BASE + NAMES.index(name)
                         try:
-                            result = client.post(f"http://127.0.0.1:{port}{path}", headers={"X-Service-Key": os.environ["INTERNAL_KEY"]})
+                            result = client.post(f"http://{connect_host}:{port}{path}", headers={"X-Service-Key": os.environ["INTERNAL_KEY"]})
                             result.raise_for_status()
                         except httpx.HTTPError:
                             print("Một lượt kiểm tra chưa hoàn tất; sẽ thử lại.", flush=True)

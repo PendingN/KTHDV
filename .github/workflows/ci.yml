@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    name: Backend & Gateway Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: javascript/package-lock.json
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+          extensions: bcmath, curl, mbstring, openssl, pdo_mysql
+          coverage: none
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install JavaScript backend dependencies
+        run: npm --prefix javascript ci
+
+      - name: PHP syntax & FX self-tests
+        run: |
+          php -l php/common.php
+          php -l php/fx/index.php
+          php -l php/reporting/index.php
+          php php/fx/index.php --self-test
+
+      - name: Python unit tests
+        run: python -B -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: JavaScript unit & recurring self-tests
+        run: |
+          npm --prefix javascript test
+          node javascript/recurring/main.js --self-test
+
+      - name: Admin console tests
+        run: node --test giao_dien/*.test.cjs
+
+      - name: Validate Docker Compose config
+        run: docker compose config --quiet
+
+  frontend-checks:
+    name: Frontend Typecheck, Lint, Build & Proxy Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: template
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: template/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type check
+        run: pnpm exec tsc --noEmit
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Build
+        run: pnpm build
+
+      - name: Proxy & unit tests
+        run: pnpm test

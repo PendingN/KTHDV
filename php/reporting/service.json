@@ -1,5 +1,5 @@
 {
-  "schema": "\nCREATE TABLE IF NOT EXISTS report_requests (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL,\n start_on DATE NOT NULL, end_on DATE NOT NULL, created_on DATE NOT NULL\n);\n",
+  "schema": "\nCREATE TABLE IF NOT EXISTS report_requests (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL,\n start_on DATE NOT NULL, end_on DATE NOT NULL, created_on DATE NOT NULL,\n INDEX idx_report_requests_user (user_id, created_on)\n);\n",
   "tables": {
     "Lịch sử xem báo cáo": "SELECT * FROM report_requests ORDER BY id DESC LIMIT 200"
   },

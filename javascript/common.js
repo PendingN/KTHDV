@@ -1,13 +1,15 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual, verify } from 'node:crypto';
 import mysql from 'mysql2/promise';
 
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const names = ['identity', 'ledger', 'planning', 'recurring', 'fx', 'reporting'];
 export const scales = { VND: 0, USD: 2, EUR: 2, JPY: 0 };
+export const requestContext = new AsyncLocalStorage();
 export const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' });
 export function requireThat(ok, message, status = 422) {
   if (!ok) throw Object.assign(new Error(message), { status });
@@ -68,10 +70,249 @@ export function money(value, unit) {
   );
   return safe(amount);
 }
+function loadPublicKey(publicKeyPem) {
+  if (typeof publicKeyPem === 'string' && publicKeyPem.trim()) {
+    return publicKeyPem.replace(/\\n/g, '\n');
+  }
+  if (process.env.JWT_PUBLIC_KEY && process.env.JWT_PUBLIC_KEY.trim()) {
+    return process.env.JWT_PUBLIC_KEY.replace(/\\n/g, '\n');
+  }
+  const keyFile = process.env.JWT_PUBLIC_KEY_FILE || path.join(root, 'data', 'jwt_public.pem');
+  try {
+    return fs.readFileSync(keyFile, 'utf8');
+  } catch {
+    requireThat(false, 'Phiên đã hết hạn hoặc token không hợp lệ', 401);
+  }
+}
+export function verifyJwt(token, publicKeyPem) {
+  const invalid = 'Phiên đã hết hạn hoặc token không hợp lệ';
+  requireThat(typeof token === 'string', invalid, 401);
+  const parts = token.split('.');
+  requireThat(
+    parts.length === 3 && parts.every((part) => /^[A-Za-z0-9_-]+$/.test(part)),
+    invalid,
+    401,
+  );
+  let header, payload;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch {
+    requireThat(false, invalid, 401);
+  }
+  requireThat(
+    header && typeof header === 'object' && !Array.isArray(header) && header.alg === 'RS256',
+    invalid,
+    401,
+  );
+  const pem = loadPublicKey(publicKeyPem);
+  let validSig = false;
+  try {
+    validSig = verify(
+      'RSA-SHA256',
+      Buffer.from(`${parts[0]}.${parts[1]}`),
+      pem,
+      Buffer.from(parts[2], 'base64url'),
+    );
+  } catch {
+    validSig = false;
+  }
+  requireThat(validSig, invalid, 401);
+  requireThat(payload && typeof payload === 'object' && !Array.isArray(payload), invalid, 401);
+  requireThat(
+    typeof payload.exp === 'number' &&
+      Number.isFinite(payload.exp) &&
+      payload.exp > Math.floor(Date.now() / 1000),
+    invalid,
+    401,
+  );
+  const sub =
+    typeof payload.sub === 'number'
+      ? payload.sub
+      : typeof payload.sub === 'string' && /^[1-9]\d*$/.test(payload.sub)
+        ? Number(payload.sub)
+        : NaN;
+  requireThat(Number.isSafeInteger(sub) && sub >= 1, invalid, 401);
+  requireThat(
+    typeof payload.email === 'string' &&
+      payload.email.trim().length > 0 &&
+      typeof payload.role === 'string' &&
+      payload.role.trim().length > 0,
+    invalid,
+    401,
+  );
+  return {
+    id: sub,
+    email: payload.email,
+    name: typeof payload.name === 'string' ? payload.name : '',
+    role: payload.role,
+    token,
+  };
+}
+export function buildOpenApi(name, metadata) {
+  const title = name[0].toUpperCase() + name.slice(1) + ' Service';
+  const paths = {
+    '/health': {
+      get: {
+        summary: 'Kiểm tra trạng thái dịch vụ và cơ sở dữ liệu',
+        responses: {
+          200: { description: 'Dịch vụ hoạt động bình thường' },
+          503: { description: 'Chưa kết nối được cơ sở dữ liệu' },
+        },
+      },
+    },
+    '/auth/login': {
+      post: {
+        summary: 'Đăng nhập qua Identity Service',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['email', 'password'],
+                properties: {
+                  email: { type: 'string', format: 'email' },
+                  password: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          200: { description: 'Đăng nhập thành công' },
+          401: { description: 'Sai email hoặc mật khẩu' },
+        },
+      },
+    },
+    '/auth/me': {
+      get: {
+        summary: 'Thông tin người dùng hiện tại từ JWT',
+        security: [{ BearerAuth: [] }],
+        responses: {
+          200: { description: 'Thông tin người dùng' },
+          401: { description: 'Token không hợp lệ hoặc đã hết hạn' },
+        },
+      },
+    },
+    '/auth/logout': {
+      post: {
+        summary: 'Đăng xuất phiên hiện tại',
+        security: [{ BearerAuth: [] }],
+        responses: {
+          200: { description: 'Đã đăng xuất' },
+          401: { description: 'Cần đăng nhập' },
+        },
+      },
+    },
+  };
+  if (name === 'recurring') {
+    paths['/subscriptions'] = {
+      get: {
+        summary: 'Danh sách khoản chi định kỳ',
+        security: [{ BearerAuth: [] }],
+        responses: {
+          200: { description: 'Danh sách khoản định kỳ của người dùng' },
+          401: { description: 'Cần đăng nhập' },
+        },
+      },
+    };
+  }
+  for (const action of metadata.actions || []) {
+    const cleanPath = action.path.split('?')[0];
+    const method = action.method.toLowerCase();
+    const parameters = [...cleanPath.matchAll(/\{([a-z_]+)\}/g)].map((m) => ({
+      name: m[1],
+      in: 'path',
+      required: true,
+      schema: { type: 'integer', minimum: 1 },
+    }));
+    const operation = {
+      summary: action.label,
+      security: [{ BearerAuth: [] }],
+      ...(parameters.length ? { parameters } : {}),
+      responses: {
+        200: { description: 'Thành công' },
+        401: { description: 'Cần đăng nhập' },
+        422: { description: 'Dữ liệu đầu vào không hợp lệ' },
+      },
+    };
+    if (action.body && typeof action.body === 'object') {
+      const properties = {};
+      for (const [k, v] of Object.entries(action.body)) {
+        properties[k] = {
+          type:
+            typeof v === 'number'
+              ? Number.isInteger(v)
+                ? 'integer'
+                : 'number'
+              : typeof v === 'boolean'
+                ? 'boolean'
+                : 'string',
+          example: v,
+        };
+      }
+      operation.requestBody = {
+        required: true,
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              properties,
+              example: action.body,
+            },
+          },
+        },
+      };
+    }
+    paths[cleanPath] ??= {};
+    paths[cleanPath][method] = operation;
+  }
+  return {
+    openapi: '3.0.3',
+    info: { title, version: '1.0.0' },
+    paths,
+    components: {
+      securitySchemes: {
+        BearerAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: 'JWT',
+        },
+      },
+    },
+  };
+}
+function swaggerHtml(name) {
+  const title = name[0].toUpperCase() + name.slice(1) + ' Service - Swagger UI';
+  return `<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${title}</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
+</head>
+<body>
+  <div id="swagger-ui"></div>
+  <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+  <script>
+    window.ui = SwaggerUIBundle({
+      url: './openapi.json',
+      dom_id: '#swagger-ui',
+      deepLinking: true,
+      persistAuthorization: true,
+    });
+  </script>
+</body>
+</html>`;
+}
 export async function peer(name, method, route, token, body) {
-  const base =
+  const base = (
     process.env[name.toUpperCase() + '_URL'] ||
-    `http://127.0.0.1:${Number(process.env.PORT_BASE || 8001) + names.indexOf(name)}`;
+    `http://127.0.0.1:${Number(process.env.PORT_BASE || 8001) + names.indexOf(name)}`
+  ).replace(/\/+$/, '');
+  const requestId = requestContext.getStore();
   let response;
   try {
     response = await fetch(base + route, {
@@ -82,14 +323,24 @@ export async function peer(name, method, route, token, body) {
           ? { Authorization: 'Bearer ' + token }
           : { 'X-Service-Key': process.env.INTERNAL_KEY || '' }),
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(requestId ? { 'X-Request-ID': requestId } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
     requireThat(false, `Service ${name} không kết nối được`, 503);
   }
-  const data = await response.json();
-  requireThat(response.ok, data.detail || `Service ${name} báo lỗi`, response.status);
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    requireThat(false, 'Service ' + name + ' trả dữ liệu không hợp lệ', 502);
+  }
+  requireThat(
+    response.ok,
+    (data && typeof data === 'object' && data.detail) || `Service ${name} báo lỗi`,
+    response.status >= 500 ? 502 : response.status,
+  );
   return data;
 }
 export async function records(user, start, end) {
@@ -161,131 +412,164 @@ export async function start(name, handler) {
   }
   const pool = mysql.createPool({ ...config, database });
   for (const sql of metadata.schema.split(';'))
-    if (sql.trim()) await query(pool, sql + ' ENGINE=InnoDB');
+    if (sql.trim())
+      await query(pool, /^\s*CREATE\s+TABLE\b/i.test(sql) ? sql + ' ENGINE=InnoDB' : sql);
   if (process.argv.includes('--setup')) {
     await pool.end();
     return;
   }
+  const openApiSpec = buildOpenApi(name, metadata);
+  const docsHtml = swaggerHtml(name);
+  const corsRegex = new RegExp(
+    process.env.CORS_ORIGIN_REGEX || '^http://(127\\.0\\.0\\.1|localhost)(:\\d+)?$',
+  );
   const port = Number(process.env.PORT_BASE || 8001) + names.indexOf(name);
+  const host = process.env.HOST || '127.0.0.1';
   const server = http.createServer(async (request, response) => {
+    const rawReqId = request.headers['x-request-id'];
+    const requestId =
+      typeof rawReqId === 'string' && rawReqId.trim()
+        ? rawReqId.trim()
+        : randomBytes(8).toString('hex');
     // Trang người dùng (/app) chạy ở cổng khác với API nên cần CORS cho localhost.
     const origin = request.headers.origin || '';
-    const cors = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)
+    const cors = corsRegex.test(origin)
       ? {
           'Access-Control-Allow-Origin': origin,
           'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE',
-          'Access-Control-Allow-Headers': 'Authorization, Content-Type, Idempotency-Key',
+          'Access-Control-Allow-Headers':
+            'Authorization, Content-Type, Idempotency-Key, X-Request-ID',
+          'Access-Control-Expose-Headers': 'X-Request-ID',
           Vary: 'Origin',
         }
       : {};
     function send(data, status = 200, type = 'application/json; charset=utf-8') {
-      response.writeHead(status, { 'Content-Type': type, ...cors });
+      response.writeHead(status, { 'Content-Type': type, 'X-Request-ID': requestId, ...cors });
       response.end(type.startsWith('application/json') ? JSON.stringify(data) : data);
     }
-    try {
-      const url = new URL(request.url, 'http://localhost');
-      const route = url.pathname;
-      const method = request.method;
-      if (method === 'OPTIONS') {
-        response.writeHead(204, cors);
-        return response.end();
-      }
-      if (method === 'GET' && ['/', '/admin'].includes(route))
-        return send(
-          fs.readFileSync(path.join(root, 'giao_dien', 'admin.html'), 'utf8'),
-          200,
-          'text/html; charset=utf-8',
-        );
-      if (method === 'GET' && route === '/app')
-        return send(
-          fs.readFileSync(path.join(root, 'giao_dien', 'user.html'), 'utf8'),
-          200,
-          'text/html; charset=utf-8',
-        );
-      if (method === 'GET' && route === '/health') return send({ service: name, status: 'ok' });
-      if (method === 'GET' && route === '/openapi.json')
-        return send({
-          openapi: '3.0.3',
-          info: { title: name + ' Service', version: '0.1' },
-          paths: {},
-        });
-      if (method === 'GET' && route === '/docs')
-        return send({ service: name, actions: metadata.actions });
-      let body = {};
-      const chunks = [];
-      let size = 0;
-      for await (const chunk of request) {
-        size += chunk.length;
-        requireThat(size <= 65536, 'JSON quá lớn', 413);
-        chunks.push(chunk);
-      }
-      if (size) {
-        try {
-          body = JSON.parse(Buffer.concat(chunks).toString());
-        } catch {
-          requireThat(false, 'JSON không hợp lệ', 422);
+    await requestContext.run(requestId, async () => {
+      try {
+        const url = new URL(request.url, 'http://localhost');
+        const route = url.pathname;
+        const method = request.method;
+        if (method === 'OPTIONS') {
+          response.writeHead(204, { 'X-Request-ID': requestId, ...cors });
+          return response.end();
         }
-      }
-      if (method === 'POST' && route === '/auth/login')
-        return send(await peer('identity', method, route, undefined, body));
-      const internal = route.startsWith('/internal/');
-      let user;
-      if (internal) {
-        const expected = Buffer.from(process.env.INTERNAL_KEY || '');
-        const actual = Buffer.from(request.headers['x-service-key'] || '');
-        requireThat(
-          expected.length > 0 &&
-            expected.length === actual.length &&
-            timingSafeEqual(expected, actual),
-          'Chỉ dành cho giao tiếp nội bộ',
-          403,
-        );
-      } else {
-        const match = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization || '');
-        requireThat(match, 'Cần đăng nhập', 401);
-        user = await peer('identity', 'GET', '/auth/me', match[1]);
-        user.token = match[1];
-      }
-      if (method === 'GET' && route === '/auth/me') {
-        const { token, ...publicUser } = user;
-        return send(publicUser);
-      }
-      if (method === 'POST' && route === '/auth/logout')
-        return send(await peer('identity', method, route, user.token));
-      if (route.startsWith('/admin/')) {
-        requireThat(user.role === 'admin', 'Cần quyền admin', 403);
-        if (method === 'GET' && route === '/admin/actions')
-          return send({
-            service: name,
-            actions: metadata.actions,
-            services: names.map((n, i) => ({
-              name: n,
-              url: `http://127.0.0.1:${Number(process.env.PORT_BASE || 8001) + i}/admin`,
-            })),
-          });
-        if (method === 'GET' && route === '/admin/data') {
-          const data = {};
-          for (const [label, sql] of Object.entries(metadata.tables))
-            data[label] = await query(pool, sql);
-          return send(data);
+        if (method === 'GET' && ['/', '/admin'].includes(route))
+          return send(
+            fs.readFileSync(path.join(root, 'giao_dien', 'admin.html'), 'utf8'),
+            200,
+            'text/html; charset=utf-8',
+          );
+        if (method === 'GET' && route === '/app')
+          return send(
+            fs.readFileSync(path.join(root, 'giao_dien', 'user.html'), 'utf8'),
+            200,
+            'text/html; charset=utf-8',
+          );
+        if (method === 'GET' && route === '/health') {
+          try {
+            await query(pool, 'SELECT 1');
+            return send({ service: name, status: 'ok', database: 'connected' });
+          } catch {
+            return send(
+              {
+                service: name,
+                status: 'degraded',
+                detail: 'Chưa kết nối được cơ sở dữ liệu',
+              },
+              503,
+            );
+          }
         }
+        if (method === 'GET' && route === '/openapi.json') return send(openApiSpec);
+        if (method === 'GET' && route === '/docs')
+          return send(docsHtml, 200, 'text/html; charset=utf-8');
+        let body = {};
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          requireThat(size <= 65536, 'JSON quá lớn', 413);
+          chunks.push(chunk);
+        }
+        if (size) {
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString());
+          } catch {
+            requireThat(false, 'JSON không hợp lệ', 422);
+          }
+        }
+        if (method === 'POST' && route === '/auth/login')
+          return send(await peer('identity', method, route, undefined, body));
+        const internal = route.startsWith('/internal/');
+        let user;
+        if (internal) {
+          const expected = Buffer.from(process.env.INTERNAL_KEY || '');
+          const actual = Buffer.from(request.headers['x-service-key'] || '');
+          requireThat(
+            expected.length > 0 &&
+              expected.length === actual.length &&
+              timingSafeEqual(expected, actual),
+            'Chỉ dành cho giao tiếp nội bộ',
+            403,
+          );
+        } else {
+          const match = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization || '');
+          requireThat(match, 'Cần đăng nhập', 401);
+          user = verifyJwt(match[1]);
+        }
+        if (method === 'GET' && route === '/auth/me') {
+          const { token, ...publicUser } = user;
+          return send(publicUser);
+        }
+        if (method === 'POST' && route === '/auth/logout')
+          return send(await peer('identity', method, route, user.token));
+        if (route.startsWith('/admin/')) {
+          requireThat(user.role === 'admin', 'Cần quyền admin', 403);
+          if (method === 'GET' && route === '/admin/actions')
+            return send({
+              service: name,
+              actions: metadata.actions,
+              services: names.map((n, i) => ({
+                name: n,
+                url: `http://127.0.0.1:${Number(process.env.PORT_BASE || 8001) + i}/admin`,
+              })),
+            });
+          if (method === 'GET' && route === '/admin/data') {
+            const data = {};
+            for (const [label, sql] of Object.entries(metadata.tables))
+              data[label] = await query(pool, sql);
+            return send(data);
+          }
+        }
+        const result = await handler({ route, method, body, user, pool, url });
+        requireThat(result !== undefined, 'Không tìm thấy API', 404);
+        send(result.data ?? result, result.status ?? 200);
+      } catch (error) {
+        const conflict = ['ER_DUP_ENTRY', 'ER_NO_REFERENCED_ROW_2'].includes(error.code);
+        const dbDown = [
+          'ECONNREFUSED',
+          'PROTOCOL_CONNECTION_LOST',
+          'ER_CON_COUNT_ERROR',
+          'ETIMEDOUT',
+          'ENOTFOUND',
+        ].includes(error.code);
+        const status = error.status || (conflict ? 409 : dbDown ? 503 : 500);
+        const detail = error.status
+          ? error.message
+          : conflict
+            ? 'Dữ liệu trùng hoặc vi phạm ràng buộc'
+            : dbDown
+              ? 'Chưa kết nối được cơ sở dữ liệu'
+              : 'Lỗi xử lý dữ liệu';
+        if (!error.status && !conflict && !dbDown) console.error(error);
+        send({ detail }, status);
       }
-      const result = await handler({ route, method, body, user, pool, url });
-      requireThat(result !== undefined, 'Không tìm thấy API', 404);
-      send(result.data ?? result, result.status ?? 200);
-    } catch (error) {
-      const conflict = ['ER_DUP_ENTRY', 'ER_NO_REFERENCED_ROW_2'].includes(error.code);
-      const status = error.status || (conflict ? 409 : 500);
-      const detail = error.status
-        ? error.message
-        : conflict
-          ? 'Dữ liệu trùng hoặc vi phạm ràng buộc'
-          : 'Lỗi xử lý dữ liệu';
-      if (!error.status && !conflict) console.error(error);
-      send({ detail }, status);
-    }
+    });
   });
-  server.listen(port, '127.0.0.1', () => console.log(`${name}: ${port}`));
+  server.listen(port, host, () => console.log(`${name}: ${port}`));
   server.on('error', (error) => {
     console.error(error.message);
     process.exit(1);

@@ -10,11 +10,13 @@ from ..common import Currency, Internal, Model, Name, PositiveMoney, User, datab
 app = service("ledger", """
 CREATE TABLE IF NOT EXISTS wallets (
  id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, name VARCHAR(120) NOT NULL,
- currency CHAR(3) NOT NULL, active INTEGER NOT NULL DEFAULT 1
+ currency CHAR(3) NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+ INDEX idx_wallets_user (user_id)
 );
 CREATE TABLE IF NOT EXISTS categories (
  id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, name VARCHAR(120) NOT NULL,
- kind VARCHAR(12) NOT NULL CHECK(kind IN ('income','expense')), active INTEGER NOT NULL DEFAULT 1
+ kind VARCHAR(12) NOT NULL CHECK(kind IN ('income','expense')), active INTEGER NOT NULL DEFAULT 1,
+ INDEX idx_categories_user (user_id)
 );
 CREATE TABLE IF NOT EXISTS category_defaults (
  user_id INTEGER PRIMARY KEY
@@ -25,17 +27,20 @@ CREATE TABLE IF NOT EXISTS transactions (
  amount_minor BIGINT NOT NULL, currency CHAR(3) NOT NULL, occurred_on DATE NOT NULL,
  note VARCHAR(500) NOT NULL, reversal_of INTEGER UNIQUE,
  request_key VARCHAR(100), request_hash CHAR(64), UNIQUE(user_id,request_key),
+ INDEX idx_tx_user_date (user_id, occurred_on),
  FOREIGN KEY(wallet_id) REFERENCES wallets(id), FOREIGN KEY(category_id) REFERENCES categories(id),
  FOREIGN KEY(reversal_of) REFERENCES transactions(id)
 );
 CREATE TABLE IF NOT EXISTS entries (
  id INTEGER PRIMARY KEY AUTO_INCREMENT, transaction_id INTEGER NOT NULL,
  wallet_id INTEGER NOT NULL, delta_minor BIGINT NOT NULL,
+ INDEX idx_entries_wallet (wallet_id),
  FOREIGN KEY(transaction_id) REFERENCES transactions(id), FOREIGN KEY(wallet_id) REFERENCES wallets(id)
 );
 CREATE TABLE IF NOT EXISTS pending_events (
  id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
- last_error VARCHAR(300) NOT NULL DEFAULT ''
+ last_error VARCHAR(300) NOT NULL DEFAULT '',
+ INDEX idx_pending_sent (sent, id)
 );
 """, {
     "Ví tiền": "SELECT * FROM wallets ORDER BY id DESC LIMIT 200",
@@ -103,7 +108,80 @@ class Transfer(Model):
     occurred_on: date
 
 
-@app.post("/wallets", status_code=201)
+class WalletCreatedOut(Model):
+    id: int
+    name: str
+    currency: str
+
+
+class WalletOut(Model):
+    id: int
+    user_id: int
+    name: str
+    currency: str
+    active: int
+    balance_minor: int
+
+
+class CategoryCreatedOut(Model):
+    id: int
+    name: str
+    kind: Literal["income", "expense"]
+
+
+class CategoryOut(Model):
+    id: int
+    user_id: int
+    name: str
+    kind: Literal["income", "expense"]
+    active: int
+
+
+class RenamedOut(Model):
+    id: int
+    name: str
+    active: bool
+
+
+class TransactionCreatedOut(Model):
+    id: int
+    amount_minor: int
+    currency: str
+
+
+class ReverseOut(Model):
+    reversal_id: int
+
+
+class AdjustOut(Model):
+    reversal_id: int
+    replacement: TransactionCreatedOut
+
+
+class TransferOut(Model):
+    id: int
+    amount_minor: int
+    received_minor: int
+    received_currency: str
+
+
+class TransactionOut(Model):
+    id: int
+    wallet_id: int
+    category_id: int | None
+    kind: Literal["income", "expense", "transfer"]
+    amount_minor: int
+    currency: str
+    occurred_on: date
+    note: str
+    reversal_of: int | None
+
+
+class DispatchOut(Model):
+    processed: int
+
+
+@app.post("/wallets", status_code=201, response_model=WalletCreatedOut)
 def create_wallet(payload: Wallet, current: User):
     with database("ledger") as db:
         row = execute(db, "INSERT INTO wallets(user_id,name,currency) VALUES(%s,%s,%s)", (
@@ -111,7 +189,7 @@ def create_wallet(payload: Wallet, current: User):
         return {"id": row.lastrowid, **payload.model_dump()}
 
 
-@app.get("/wallets")
+@app.get("/wallets", response_model=list[WalletOut])
 def wallets(current: User):
     with database("ledger") as db:
         return rows(db, "SELECT w.*,COALESCE(SUM(e.delta_minor),0) AS balance_minor "
@@ -119,7 +197,7 @@ def wallets(current: User):
                     "WHERE w.user_id=%s GROUP BY w.id", (current["id"],))
 
 
-@app.post("/categories", status_code=201)
+@app.post("/categories", status_code=201, response_model=CategoryCreatedOut)
 def create_category(payload: Category, current: User):
     with database("ledger") as db:
         row = execute(db, "INSERT INTO categories(user_id,name,kind) VALUES(%s,%s,%s)", (
@@ -127,7 +205,7 @@ def create_category(payload: Category, current: User):
         return {"id": row.lastrowid, **payload.model_dump()}
 
 
-@app.get("/categories")
+@app.get("/categories", response_model=list[CategoryOut])
 def categories(current: User):
     with database("ledger") as db:
         # The marker serializes concurrent requests and preserves later renames/deactivations.
@@ -150,12 +228,12 @@ def rename(table, record_id, payload, current):
     return {"id": record_id, **payload.model_dump()}
 
 
-@app.patch("/wallets/{record_id}")
+@app.patch("/wallets/{record_id}", response_model=RenamedOut)
 def rename_wallet(record_id: int, payload: Rename, current: User):
     return rename("wallets", record_id, payload, current)
 
 
-@app.patch("/categories/{record_id}")
+@app.patch("/categories/{record_id}", response_model=RenamedOut)
 def rename_category(record_id: int, payload: Rename, current: User):
     return rename("categories", record_id, payload, current)
 
@@ -175,7 +253,7 @@ def insert_transaction(db, current_id, payload, key=None, request_hash=None):
     return {"id": cursor.lastrowid, "amount_minor": amount, "currency": wallet["currency"]}
 
 
-@app.post("/transactions", status_code=201)
+@app.post("/transactions", status_code=201, response_model=TransactionCreatedOut)
 def create_transaction(payload: Transaction, current: User,
                        idempotency_key: Annotated[str | None, Header(max_length=100, min_length=1)] = None):
     digest = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
@@ -206,14 +284,14 @@ def reverse_in_db(db, transaction_id, current_id):
     return cursor.lastrowid
 
 
-@app.post("/transactions/{transaction_id}/reverse")
+@app.post("/transactions/{transaction_id}/reverse", response_model=ReverseOut)
 def reverse(transaction_id: int, current: User):
     with database("ledger") as db:
         execute(db, "START TRANSACTION")
         return {"reversal_id": reverse_in_db(db, transaction_id, current["id"])}
 
 
-@app.post("/transactions/{transaction_id}/adjust")
+@app.post("/transactions/{transaction_id}/adjust", response_model=AdjustOut)
 def adjust(transaction_id: int, payload: Transaction, current: User):
     with database("ledger") as db:
         execute(db, "START TRANSACTION")
@@ -221,7 +299,7 @@ def adjust(transaction_id: int, payload: Transaction, current: User):
         return {"reversal_id": reversal_id, "replacement": insert_transaction(db, current["id"], payload)}
 
 
-@app.post("/transfers", status_code=201)
+@app.post("/transfers", status_code=201, response_model=TransferOut)
 def transfer(payload: Transfer, current: User):
     with database("ledger") as db:
         execute(db, "START TRANSACTION")
@@ -250,19 +328,19 @@ def transaction_list(user_id, start, end, limit, offset):
                         user_id, start.isoformat(), end.isoformat(), limit, offset))
 
 
-@app.get("/transactions")
+@app.get("/transactions", response_model=list[TransactionOut])
 def transactions(current: User, start: date = date(2000, 1, 1), end: date = date(2100, 1, 1),
                  limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
     return transaction_list(current["id"], start, end, limit, offset)
 
 
-@app.get("/internal/transactions/{user_id}")
+@app.get("/internal/transactions/{user_id}", response_model=list[TransactionOut])
 def internal_transactions(user_id: int, access: Internal, start: date = date(2000, 1, 1),
                           end: date = date(2100, 1, 1), offset: int = Query(0, ge=0)):
     return transaction_list(user_id, start, end, 500, offset)
 
 
-@app.post("/internal/dispatch")
+@app.post("/internal/dispatch", response_model=DispatchOut)
 async def dispatch(access: Internal):
     with database("ledger") as db:
         events = rows(db, "SELECT id,user_id FROM pending_events WHERE sent=0 ORDER BY id LIMIT 30")
