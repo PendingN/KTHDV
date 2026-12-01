@@ -77,8 +77,9 @@ if (process.argv.includes('--self-test')) {
   assert.equal(nextDate('2027-02-28', 'monthly', 31), '2027-03-31');
   assert.equal(nextDate('2024-02-29', 'yearly', 29), '2025-02-28');
   assert.equal(nextDate('2026-12-28', 'weekly', 28), '2027-01-04');
-  assert.equal(money('10.50', 'USD'), 1050);
-  assert.throws(() => money('0.001', 'USD'));
+  assert.equal(money('200000', 'VND'), 200000);
+  assert.throws(() => money('10.5', 'VND'));
+  assert.throws(() => money('10.50', 'USD'));
   assert.throws(() => date('2026-02-30'));
   console.log('PASS: lịch cuối tháng, năm nhuận, tiền và ngày');
 } else

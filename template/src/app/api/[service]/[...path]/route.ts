@@ -14,10 +14,15 @@ async function handle(
 ) {
   const { service, path } = await context.params;
   const route = "/" + path.join("/");
+  const requestId =
+    request.headers.get("x-request-id")?.trim() || crypto.randomUUID();
   const json = (detail: string, status: number) =>
     NextResponse.json(
       { detail },
-      { status, headers: { "Cache-Control": "no-store" } },
+      {
+        status,
+        headers: { "Cache-Control": "no-store", "X-Request-ID": requestId },
+      },
     );
   if (!allowed(service, route, request.method))
     return json("Không tìm thấy API người dùng", 404);
@@ -28,7 +33,10 @@ async function handle(
   const token = request.cookies.get(sessionCookie)?.value;
   if (!publicRoute && !token) return json("Cần đăng nhập", 401);
   try {
-    const headers = new Headers({ Accept: "application/json" });
+    const headers = new Headers({
+      Accept: "application/json",
+      "X-Request-ID": requestId,
+    });
     if (token && !publicRoute) headers.set("Authorization", "Bearer " + token);
     let body: ArrayBuffer | undefined;
     if (request.method !== "GET") {
@@ -102,6 +110,10 @@ async function handle(
       }
     }
     response.headers.set("Cache-Control", "no-store");
+    response.headers.set(
+      "X-Request-ID",
+      upstream.headers.get("x-request-id") || requestId,
+    );
     if (
       (!publicRoute && upstream.status === 401) ||
       (service === "identity" && route === "/auth/logout" && upstream.ok)

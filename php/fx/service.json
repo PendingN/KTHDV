@@ -1,7 +1,8 @@
 {
-  "schema": "\nCREATE TABLE IF NOT EXISTS rates (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, base CHAR(3) NOT NULL, quote CHAR(3) NOT NULL,\n rate DECIMAL(30,12) NOT NULL, effective_on DATE NOT NULL, source VARCHAR(120) NOT NULL,\n UNIQUE(base,quote,effective_on)\n);\n",
+  "schema": "\nCREATE TABLE IF NOT EXISTS rates (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, base CHAR(3) NOT NULL, quote CHAR(3) NOT NULL,\n rate DECIMAL(30,12) NOT NULL, effective_on DATE NOT NULL, source VARCHAR(120) NOT NULL,\n UNIQUE(base,quote,effective_on)\n);\nCREATE TABLE IF NOT EXISTS fx_idempotency (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, scope VARCHAR(40) NOT NULL, request_key VARCHAR(128) NOT NULL,\n request_hash CHAR(64) NOT NULL, status_code INTEGER NOT NULL, response_json MEDIUMTEXT NOT NULL,\n created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n UNIQUE(scope,request_key)\n);\n",
   "tables": {
-    "Tỷ giá": "SELECT * FROM rates ORDER BY effective_on DESC,id DESC LIMIT 200"
+    "Tỷ giá": "SELECT * FROM rates ORDER BY effective_on DESC,id DESC LIMIT 200",
+    "Idempotency & Webhook": "SELECT id,scope,request_key,status_code,created_at FROM fx_idempotency ORDER BY id DESC LIMIT 100"
   },
   "actions": [
     {

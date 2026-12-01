@@ -10,6 +10,8 @@ export const sessionCookie = "kthdv_session";
 export function serviceUrl(name: string) {
   const index = services.indexOf(name as (typeof services)[number]);
   if (index < 0) throw new Error("Service không hợp lệ");
+  const envUrl = process.env[name.toUpperCase() + "_URL"];
+  if (envUrl) return envUrl.replace(/\/+$/, "");
   return "http://127.0.0.1:" + (Number(process.env.PORT_BASE || 8001) + index);
 }
 const routes: Record<string, [RegExp, string[]][]> = {
