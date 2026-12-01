@@ -18,6 +18,9 @@ import {
 export function Accounts() {
   const wallets = useResource<Wallet[]>("ledger", "/wallets"),
     categories = useResource<Category[]>("ledger", "/categories");
+  // Ví và danh mục đã xoá vẫn được trả về để giao dịch cũ hiển thị đúng tên, nhưng ẩn khỏi danh sách quản lý.
+  const visibleWallets = wallets.data?.filter((w) => w.active);
+  const visibleCategories = categories.data?.filter((c) => c.active);
   const [edit, setEdit] = useState<{
     type: "wallets" | "categories";
     item?: Wallet | Category;
@@ -47,20 +50,17 @@ export function Accounts() {
       <Panel title="Ví tiền">
         <ResourceState
           resource={wallets}
-          empty={wallets.data?.length === 0}
+          empty={visibleWallets?.length === 0}
           fallback={<CardsSkeleton />}
         />
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {wallets.data?.map((w) => (
+          {visibleWallets?.map((w) => (
             <div
               key={w.id}
               className="motion-item space-y-4 rounded-xl border bg-muted/20 p-5"
             >
               <div className="flex items-center justify-between">
                 <WalletIcon className="size-5 text-muted-foreground" />
-                <span className="text-xs text-muted-foreground">
-                  {w.active ? "Đang dùng" : "Đã ngừng dùng"}
-                </span>
               </div>
               <div>
                 <h2 className="font-medium">{w.name}</h2>
@@ -74,23 +74,27 @@ export function Accounts() {
                   variant="outline"
                   onClick={() => setEdit({ type: "wallets", item: w })}
                 >
-                  Đổi tên
+                  Sửa
                 </Button>
                 <Action
                   confirm={
-                    w.active
-                      ? "Ngừng dùng ví này? Lịch sử giao dịch vẫn được giữ."
+                    Number(w.balance_minor) === 0
+                      ? `Xoá ví "${w.name}"? Các giao dịch cũ vẫn được giữ.`
                       : undefined
                   }
-                  run={() =>
-                    api("ledger", "/wallets/" + w.id, {
+                  run={async () => {
+                    if (Number(w.balance_minor) !== 0)
+                      throw new Error(
+                        "Ví còn số dư. Hãy chuyển hết tiền sang ví khác trước khi xoá.",
+                      );
+                    await api("ledger", "/wallets/" + w.id, {
                       method: "PATCH",
-                      body: { name: w.name, active: !w.active },
-                    })
-                  }
+                      body: { name: w.name, active: false },
+                    });
+                  }}
                   onDone={reload}
                 >
-                  {w.active ? "Ngừng dùng" : "Dùng lại"}
+                  Xoá
                 </Action>
               </div>
             </div>
@@ -101,36 +105,35 @@ export function Accounts() {
         <ResourceState
           resource={categories}
           fallback={<TableSkeleton />}
-          empty={categories.data?.length === 0}
+          empty={visibleCategories?.length === 0}
         />
-        {!!categories.data?.length && (
+        {!!visibleCategories?.length && (
           <DataTable
-            columns={["Tên danh mục", "Loại", "Trạng thái", "Thao tác"]}
-            rows={categories.data.map((c) => ({
+            columns={["Tên danh mục", "Loại", "Thao tác"]}
+            rows={visibleCategories.map((c) => ({
               id: c.id,
               cells: [
                 c.name,
                 c.kind === "income" ? "Thu nhập" : "Chi tiêu",
-                c.active ? "Đang dùng" : "Đã ngừng dùng",
                 <div key="actions" className="flex gap-2">
                   <Button
                     variant="outline"
                     size="sm"
                     onClick={() => setEdit({ type: "categories", item: c })}
                   >
-                    Đổi tên
+                    Sửa
                   </Button>
                   <Action
-                    confirm={c.active ? "Ngừng dùng danh mục này?" : undefined}
+                    confirm={`Xoá danh mục "${c.name}"? Các giao dịch cũ vẫn được giữ.`}
                     run={() =>
                       api("ledger", "/categories/" + c.id, {
                         method: "PATCH",
-                        body: { name: c.name, active: !c.active },
+                        body: { name: c.name, active: false },
                       })
                     }
                     onDone={reload}
                   >
-                    {c.active ? "Ngừng dùng" : "Dùng lại"}
+                    Xoá
                   </Action>
                 </div>,
               ],
@@ -141,7 +144,7 @@ export function Accounts() {
       {edit && (
         <Editor
           title={
-            (edit.item ? "Đổi tên " : "Thêm ") +
+            (edit.item ? "Sửa " : "Thêm ") +
             (edit.type === "wallets" ? "ví" : "danh mục")
           }
           initial={{
