@@ -13,6 +13,9 @@ import {
   requireThat,
   today,
 } from '../common.js';
+import { createStreamHub } from './stream.js';
+
+const streams = createStreamHub(25000);
 
 export function nextDate(value, period, anchor) {
   const current = new Date(value + 'T00:00:00Z');
@@ -56,16 +59,22 @@ async function reminders(pool, user) {
     const threshold = new Date(item.next_due + 'T00:00:00Z');
     threshold.setUTCDate(threshold.getUTCDate() - item.remind_days);
     if (threshold.toISOString().slice(0, 10) <= today()) {
+      const message = `${item.name} đến hạn ${item.next_due}`;
+      const createdOn = today();
       const row = await query(
         pool,
         'INSERT IGNORE INTO notifications(user_id,message,dedup_key,created_on) VALUES(?,?,?,?)',
-        [
-          item.user_id,
-          `${item.name} đến hạn ${item.next_due}`,
-          `subscription:${item.id}:${item.next_due}`,
-          today(),
-        ],
+        [item.user_id, message, `subscription:${item.id}:${item.next_due}`, createdOn],
       );
+      if (row.affectedRows === 1) {
+        streams.publish(Number(item.user_id), {
+          id: Number(row.insertId),
+          user_id: Number(item.user_id),
+          message,
+          created_on: createdOn,
+          is_read: 0,
+        });
+      }
       created += row.affectedRows;
     }
   }
@@ -83,7 +92,7 @@ if (process.argv.includes('--self-test')) {
   assert.throws(() => date('2026-02-30'));
   console.log('PASS: lịch cuối tháng, năm nhuận, tiền và ngày');
 } else
-  await start('recurring', async ({ route, method, body, user, pool }) => {
+  await start('recurring', async ({ route, method, body, user, pool, request, response, cors, requestId }) => {
     if (route === '/subscriptions' && method === 'POST') {
       const row = await query(
         pool,
@@ -128,12 +137,39 @@ if (process.argv.includes('--self-test')) {
     if (route === '/internal/reminders/check' && method === 'POST') return reminders(pool);
     if (route === '/internal/notifications' && method === 'POST') {
       fields(body, ['user_id', 'message', 'dedup_key']);
+      const userId = integer(body.user_id);
+      const message = text(body.message, 500);
+      const dedupKey = text(body.dedup_key, 160);
+      const createdOn = today();
       const row = await query(
         pool,
         'INSERT IGNORE INTO notifications(user_id,message,dedup_key,created_on) VALUES(?,?,?,?)',
-        [integer(body.user_id), text(body.message, 500), text(body.dedup_key, 160), today()],
+        [userId, message, dedupKey, createdOn],
       );
+      if (row.affectedRows === 1) {
+        streams.publish(userId, {
+          id: Number(row.insertId),
+          user_id: userId,
+          message,
+          created_on: createdOn,
+          is_read: 0,
+        });
+      }
       return { status: 201, data: { created: row.affectedRows > 0 } };
+    }
+    if (route === '/notifications/stream' && method === 'GET') {
+      response.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        'X-Request-ID': requestId,
+        ...cors,
+      });
+      response.flushHeaders?.();
+      response.write(': connected\n\n');
+      streams.add(user.id, response, request);
+      return;
     }
     if (route === '/notifications' && method === 'GET')
       return query(pool, 'SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 200', [

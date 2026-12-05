@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { NavMain } from "@/components/nav-main";
 import { NavUser } from "@/components/nav-user";
+import { useNotifications } from "@/components/finance/notifications";
 import {
   Sidebar,
   SidebarContent,
@@ -41,6 +42,10 @@ const insights = [
   { title: "Hồ sơ", url: "/settings", icon: <UserIcon /> },
 ];
 export function AppSidebar({ user }: { user: User }) {
+  const { unreadCount } = useNotifications();
+  const planningItems = planning.map((item) =>
+    item.url === "/notifications" ? { ...item, badge: unreadCount } : item,
+  );
   return (
     <Sidebar variant="inset">
       <SidebarHeader>
@@ -62,7 +67,7 @@ export function AppSidebar({ user }: { user: User }) {
       </SidebarHeader>
       <SidebarContent>
         <NavMain label="Hằng ngày" items={daily} />
-        <NavMain label="Kế hoạch" items={planning} />
+        <NavMain label="Kế hoạch" items={planningItems} />
         <NavMain label="Phân tích & tài khoản" items={insights} />
       </SidebarContent>
       <SidebarFooter>

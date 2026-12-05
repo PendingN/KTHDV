@@ -217,6 +217,16 @@ export function buildOpenApi(name, metadata) {
         },
       },
     };
+    paths['/notifications/stream'] = {
+      get: {
+        summary: 'Luồng SSE đẩy thông báo thời gian thực',
+        security: [{ BearerAuth: [] }],
+        responses: {
+          200: { description: 'Luồng text/event-stream cho người dùng hiện tại' },
+          401: { description: 'Cần đăng nhập' },
+        },
+      },
+    };
   }
   for (const action of metadata.actions || []) {
     const cleanPath = action.path.split('?')[0];
@@ -544,7 +554,19 @@ export async function start(name, handler) {
             return send(data);
           }
         }
-        const result = await handler({ route, method, body, user, pool, url });
+        const result = await handler({
+          route,
+          method,
+          body,
+          user,
+          pool,
+          url,
+          request,
+          response,
+          cors,
+          requestId,
+        });
+        if (response.headersSent || response.writableEnded) return;
         requireThat(result !== undefined, 'Không tìm thấy API', 404);
         send(result.data ?? result, result.status ?? 200);
       } catch (error) {

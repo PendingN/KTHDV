@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test common.test.js planning/usage.test.js"
+    "test": "node --test common.test.js planning/usage.test.js recurring/stream.test.js"
   },
   "dependencies": {
     "mysql2": "^3.15.0"

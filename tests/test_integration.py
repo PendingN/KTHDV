@@ -1235,7 +1235,8 @@ def test_partial_failure_and_downstream_outage_recovery(stack: _LiveStack) -> No
             try:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT id, sent, last_error FROM pending_events WHERE user_id=%s ORDER BY id DESC LIMIT 1",
+                        "SELECT id, sent, attempts, next_try_at, NOW() AS db_now, last_error "
+                        "FROM pending_events WHERE user_id=%s ORDER BY id DESC LIMIT 1",
                         (user_id,),
                     )
                     pending_row = cur.fetchone()
@@ -1243,10 +1244,27 @@ def test_partial_failure_and_downstream_outage_recovery(stack: _LiveStack) -> No
                 conn.close()
             assert pending_row is not None
             assert pending_row["sent"] == 0
+            assert pending_row["attempts"] == 1
+            assert pending_row["next_try_at"] > pending_row["db_now"]
             assert pending_row["last_error"] != ""
 
-            # Restart planning and verify dispatch recovers
+            # Restart planning; event is still in backoff window so immediate dispatch skips it
             stack.start_service("planning")
+            during_backoff = client.post(
+                f"{stack.urls['ledger']}/internal/dispatch",
+                headers={"X-Service-Key": stack.internal_key},
+            )
+            assert during_backoff.status_code == 200, during_backoff.text
+            assert during_backoff.json()["processed"] == 0
+
+            # Admin retry resets attempts=0 and next_try_at=NOW() so recovery dispatch succeeds
+            retry_resp = client.post(
+                f"{stack.urls['ledger']}/admin/pending-events/{pending_row['id']}/retry",
+                headers=admin_headers,
+            )
+            assert retry_resp.status_code == 200, retry_resp.text
+            assert retry_resp.json() == {"id": pending_row["id"], "attempts": 0, "retried": True}
+
             recovered_dispatch = client.post(
                 f"{stack.urls['ledger']}/internal/dispatch",
                 headers={"X-Service-Key": stack.internal_key},
@@ -1257,11 +1275,12 @@ def test_partial_failure_and_downstream_outage_recovery(stack: _LiveStack) -> No
             conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
             try:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT sent, last_error FROM pending_events WHERE id=%s", (pending_row["id"],))
+                    cur.execute("SELECT sent, attempts, last_error FROM pending_events WHERE id=%s", (pending_row["id"],))
                     replayed_row = cur.fetchone()
             finally:
                 conn.close()
             assert replayed_row["sent"] == 1
+            assert replayed_row["attempts"] == 0
             assert replayed_row["last_error"] == ""
 
             notifs = client.get(f"{stack.urls['recurring']}/notifications", headers=user_headers)
@@ -1303,3 +1322,186 @@ def test_partial_failure_and_downstream_outage_recovery(stack: _LiveStack) -> No
 
         me_recovered = client.get(f"{stack.urls['identity']}/auth/me", headers=user_headers)
         assert me_recovered.status_code == 200, me_recovered.text
+
+
+def test_concurrent_idempotency_outbox_non_blocking_and_sse_stream(stack: _LiveStack) -> None:
+    if not stack.managed:
+        pytest.skip("Requires managed stack with direct MySQL inspection")
+
+    today_d = _today_hcm()
+    today_str = today_d.isoformat()
+    month_start = today_d.replace(day=1).isoformat()
+    next_month_first = (today_d.replace(day=28) + timedelta(days=4)).replace(day=1)
+    month_end = (next_month_first - timedelta(days=1)).isoformat()
+
+    with _client() as client:
+        user_info, token = _register_and_login(
+            client,
+            stack,
+            f"race.sse.{os.getpid()}@example.test",
+            "Race SSE User",
+        )
+        user_id = user_info["id"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        wallet_id = client.post(
+            f"{stack.urls['ledger']}/wallets",
+            headers=headers,
+            json={"name": "Ví đồng thời", "currency": "VND"},
+        ).json()["id"]
+        cat_id = client.post(
+            f"{stack.urls['ledger']}/categories",
+            headers=headers,
+            json={"name": "Chi đồng thời", "kind": "expense"},
+        ).json()["id"]
+
+        # 1. Two concurrent threads sending the exact same Idempotency-Key -> same tx id, 1 DB row
+        same_key = f"concurrent-same-{os.getpid()}"
+        payload = {
+            "wallet_id": wallet_id,
+            "category_id": cat_id,
+            "kind": "expense",
+            "amount": "75000",
+            "occurred_on": today_str,
+            "note": "Concurrent identical tx",
+        }
+        barrier = threading.Barrier(2)
+        responses: list[httpx.Response] = []
+        errors: list[BaseException] = []
+
+        def send_tx(body: dict[str, Any], key: str) -> None:
+            try:
+                with _client() as thread_client:
+                    barrier.wait(timeout=5)
+                    resp = thread_client.post(
+                        f"{stack.urls['ledger']}/transactions",
+                        headers={**headers, "Idempotency-Key": key},
+                        json=body,
+                    )
+                    responses.append(resp)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=send_tx, args=(payload, same_key))
+        t2 = threading.Thread(target=send_tx, args=(payload, same_key))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        assert not errors, errors
+        assert len(responses) == 2
+        assert all(r.status_code == 201 for r in responses), [r.text for r in responses]
+        assert responses[0].json()["id"] == responses[1].json()["id"]
+
+        conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) AS cnt FROM transactions WHERE user_id=%s AND request_key=%s",
+                    (user_id, same_key),
+                )
+                assert cur.fetchone()["cnt"] == 1
+        finally:
+            conn.close()
+
+        # 2. Thirty failed/exhausted pending_events do not block the 31st event
+        conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE pending_events SET sent=1 WHERE sent=0")
+                cur.executemany(
+                    "INSERT INTO pending_events(user_id, sent, attempts, next_try_at, last_error) "
+                    "VALUES(%s, 0, 5, NOW() - INTERVAL 1 MINUTE, 'exhausted')",
+                    [(999000 + i,) for i in range(30)],
+                )
+                cur.execute("INSERT INTO pending_events(user_id) VALUES(%s)", (user_id,))
+                event_31_id = cur.lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+
+        dispatch_resp = client.post(
+            f"{stack.urls['ledger']}/internal/dispatch",
+            headers={"X-Service-Key": stack.internal_key},
+        )
+        assert dispatch_resp.status_code == 200, dispatch_resp.text
+        assert dispatch_resp.json()["processed"] == 1
+
+        conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT sent FROM pending_events WHERE id=%s", (event_31_id,))
+                assert cur.fetchone()["sent"] == 1
+        finally:
+            conn.close()
+
+        # 3. Realtime SSE stream receives budget notification when over-budget transaction dispatches
+        budget_resp = client.post(
+            f"{stack.urls['planning']}/budgets",
+            headers=headers,
+            json={
+                "name": "Ngân sách SSE",
+                "category_id": cat_id,
+                "currency": "VND",
+                "limit_amount": "100000",
+                "start_on": month_start,
+                "end_on": month_end,
+                "threshold": 80,
+            },
+        )
+        assert budget_resp.status_code == 201, budget_resp.text
+
+        connected = threading.Event()
+        sse_events: list[dict[str, Any]] = []
+        sse_errors: list[BaseException] = []
+
+        def listen_sse() -> None:
+            try:
+                with httpx.Client(timeout=httpx.Timeout(10.0, read=10.0), trust_env=False) as sse_client:
+                    with sse_client.stream(
+                        "GET",
+                        f"{stack.urls['recurring']}/notifications/stream",
+                        headers=headers,
+                    ) as resp:
+                        assert resp.status_code == 200
+                        assert "text/event-stream" in resp.headers.get("content-type", "")
+                        for line in resp.iter_lines():
+                            if line.startswith(": connected"):
+                                connected.set()
+                            elif line.startswith("data: "):
+                                sse_events.append(json.loads(line[6:]))
+                                break
+            except BaseException as exc:
+                sse_errors.append(exc)
+                connected.set()
+
+        listener = threading.Thread(target=listen_sse, daemon=True)
+        listener.start()
+        assert connected.wait(timeout=5), "SSE stream did not connect"
+
+        over_tx = client.post(
+            f"{stack.urls['ledger']}/transactions",
+            headers=headers,
+            json={
+                "wallet_id": wallet_id,
+                "category_id": cat_id,
+                "kind": "expense",
+                "amount": "50000",
+                "occurred_on": today_str,
+                "note": "Vượt ngân sách SSE",
+            },
+        )
+        assert over_tx.status_code == 201, over_tx.text
+
+        sse_dispatch = client.post(
+            f"{stack.urls['ledger']}/internal/dispatch",
+            headers={"X-Service-Key": stack.internal_key},
+        )
+        assert sse_dispatch.status_code == 200, sse_dispatch.text
+
+        listener.join(timeout=10)
+        assert not sse_errors, sse_errors
+        assert len(sse_events) == 1
+        assert "Ngân sách SSE" in sse_events[0]["message"]
+        assert sse_events[0]["is_read"] == 0

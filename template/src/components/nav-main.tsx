@@ -6,6 +6,7 @@ import {
   SidebarGroup,
   SidebarGroupLabel,
   SidebarMenu,
+  SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
   useSidebar,
@@ -20,6 +21,7 @@ export function NavMain({
     title: string;
     url: string;
     icon: React.ReactNode;
+    badge?: number;
   }[];
 }) {
   const pathname = usePathname();
@@ -42,6 +44,11 @@ export function NavMain({
               {item.icon}
               <span>{item.title}</span>
             </SidebarMenuButton>
+            {item.badge !== undefined && item.badge > 0 && (
+              <SidebarMenuBadge className="rounded-full bg-primary px-1.5 text-primary-foreground">
+                {item.badge > 99 ? "99+" : item.badge}
+              </SidebarMenuBadge>
+            )}
           </SidebarMenuItem>
         ))}
       </SidebarMenu>

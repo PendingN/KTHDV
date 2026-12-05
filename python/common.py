@@ -40,6 +40,7 @@ CORS_ORIGIN_REGEX = os.getenv("CORS_ORIGIN_REGEX", r"^http://(127\.0\.0\.1|local
 
 _pwd_hasher = PasswordHash.recommended()
 _request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
+_http_client: httpx.AsyncClient | None = None
 
 
 class Model(BaseModel):
@@ -316,8 +317,11 @@ async def peer(name: str, method: str, path: str, *, token=None, user_id=None, *
         headers["X-Request-ID"] = request_id
     url = os.getenv(f"{name.upper()}_URL", f"http://127.0.0.1:{PORT_BASE + NAMES.index(name)}").rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-            response = await client.request(method, url + path, headers=headers, **kwargs)
+        if _http_client is not None and not _http_client.is_closed:
+            response = await _http_client.request(method, url + path, headers=headers, **kwargs)
+        else:
+            async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+                response = await client.request(method, url + path, headers=headers, **kwargs)
     except httpx.HTTPError as exc:
         raise HTTPException(503, f"Service {name} không kết nối được") from exc
     if response.is_error:
@@ -419,12 +423,25 @@ Admin = Annotated[dict, Depends(admin)]
 def service(name: str, schema: str, tables: dict[str, str], actions: list[dict]):
     @asynccontextmanager
     async def lifespan(app):
+        global _http_client
         if app.state.schema:
             on_startup = getattr(app.state, "on_startup", None)
             if on_startup is not None:
                 on_startup()
             initialize(name, app.state.schema)
-        yield
+            on_migrate = getattr(app.state, "on_migrate", None)
+            if on_migrate is not None:
+                on_migrate()
+        client = httpx.AsyncClient(timeout=10, trust_env=False)
+        app.state.http_client = client
+        previous_client = _http_client
+        _http_client = client
+        try:
+            yield
+        finally:
+            if _http_client is client:
+                _http_client = previous_client
+            await client.aclose()
 
     app = FastAPI(title=f"{name.title()} Service", version="0.1.0", lifespan=lifespan)
     app.state.name = name

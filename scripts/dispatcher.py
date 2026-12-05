@@ -24,7 +24,7 @@ def _resolve_internal_key() -> str:
 
 
 def _dispatch_interval() -> float:
-    raw = os.getenv("DISPATCH_INTERVAL", "30").strip()
+    raw = os.getenv("DISPATCH_INTERVAL", "5").strip()
     try:
         interval = float(raw)
     except ValueError as exc:

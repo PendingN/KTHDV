@@ -40,6 +40,7 @@ const routes: Record<string, [RegExp, string[]][]> = {
     [/^\/subscriptions\/[1-9]\d*\/paid$/, ["POST"]],
     [/^\/reminders\/check$/, ["POST"]],
     [/^\/(notifications|suggestions)$/, ["GET"]],
+    [/^\/notifications\/stream$/, ["GET"]],
     [/^\/notifications\/[1-9]\d*\/read$/, ["PATCH"]],
   ],
   fx: [

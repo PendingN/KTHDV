@@ -8,6 +8,7 @@ import {
 } from "@/lib/backend";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 async function handle(
   request: NextRequest,
   context: { params: Promise<{ service: string; path: string[] }> },
@@ -32,9 +33,13 @@ async function handle(
     service === "identity" && ["/users", "/auth/login"].includes(route);
   const token = request.cookies.get(sessionCookie)?.value;
   if (!publicRoute && !token) return json("Cần đăng nhập", 401);
+  const isEventStream =
+    service === "recurring" &&
+    route === "/notifications/stream" &&
+    request.method === "GET";
   try {
     const headers = new Headers({
-      Accept: "application/json",
+      Accept: isEventStream ? "text/event-stream" : "application/json",
       "X-Request-ID": requestId,
     });
     if (token && !publicRoute) headers.set("Authorization", "Bearer " + token);
@@ -83,11 +88,23 @@ async function handle(
         body,
         cache: "no-store",
         redirect: "manual",
-        signal: AbortSignal.timeout(15000),
+        signal: isEventStream ? request.signal : AbortSignal.timeout(15000),
       },
     );
     let response: NextResponse;
-    if (service === "identity" && route === "/auth/login" && upstream.ok) {
+    if (isEventStream && upstream.ok) {
+      response = new NextResponse(upstream.body, {
+        status: upstream.status,
+      });
+      response.headers.set(
+        "Content-Type",
+        upstream.headers.get("content-type") ||
+          "text/event-stream; charset=utf-8",
+      );
+      response.headers.set("Cache-Control", "no-cache, no-store, no-transform");
+      response.headers.set("Connection", "keep-alive");
+      response.headers.set("X-Accel-Buffering", "no");
+    } else if (service === "identity" && route === "/auth/login" && upstream.ok) {
       const session = (await upstream.json()) as {
         access_token: string;
         expires_at: number;
@@ -109,7 +126,9 @@ async function handle(
         if (value) response.headers.set(name, value);
       }
     }
-    response.headers.set("Cache-Control", "no-store");
+    if (!isEventStream || !upstream.ok) {
+      response.headers.set("Cache-Control", "no-store");
+    }
     response.headers.set(
       "X-Request-ID",
       upstream.headers.get("x-request-id") || requestId,

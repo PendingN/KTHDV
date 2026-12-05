@@ -63,6 +63,23 @@ before(async () => {
         res.statusCode = 403;
         return res.end(JSON.stringify({ detail: "Không được phép" }));
       }
+      if (i === 3 && req.url === "/notifications/stream") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        });
+        res.write(": connected\n\n");
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.write(
+              'event: notification\ndata: {"id":42,"message":"Vượt 80%","created_on":"2026-10-05","is_read":0}\n\n',
+            );
+          }
+        }, 40);
+        req.on("close", () => clearTimeout(timer));
+        return;
+      }
       res.end(JSON.stringify({ ok: true, url: req.url }));
     });
     server.listen(18101 + i, "127.0.0.1");
@@ -217,6 +234,30 @@ test("Unsupported product pages return 404", async () => {
       (await fetch(origin + "/" + route, { headers: session })).status,
       404,
     );
+});
+test("SSE notification stream passes through chunks without buffering", async () => {
+  const controller = new AbortController();
+  const response = await fetch(origin + "/api/recurring/notifications/stream", {
+    headers: session,
+    signal: controller.signal,
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type"), /text\/event-stream/);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let receivedText = "";
+  try {
+    while (!receivedText.includes("event: notification")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      receivedText += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    controller.abort();
+    await reader.cancel().catch(() => {});
+  }
+  assert.match(receivedText, /"id":42/);
+  assert.match(receivedText, /Vượt 80%/);
 });
 test("Offline service returns actionable error", async () => {
   upstreams[4].closeAllConnections();

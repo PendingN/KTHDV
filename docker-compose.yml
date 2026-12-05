@@ -206,7 +206,7 @@ services:
     environment:
       <<: *service-urls
       INTERNAL_KEY: "${INTERNAL_KEY:-kthdv-dev-internal-key-change-me}"
-      DISPATCH_INTERVAL: "${DISPATCH_INTERVAL:-30}"
+      DISPATCH_INTERVAL: "${DISPATCH_INTERVAL:-5}"
     depends_on:
       ledger-service:
         condition: service_healthy

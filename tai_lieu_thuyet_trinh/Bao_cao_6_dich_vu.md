@@ -183,7 +183,7 @@ Ví dụ body hợp lệ, trong đó các ID cần thay bằng ID thực tế c�
 }
 ```
 
-`Idempotency-Key` là header tùy chọn. Gửi lại cùng khóa và cùng nội dung sẽ dùng lại giao dịch đã có; cùng khóa nhưng nội dung khác bị từ chối với 409. Không nên suy ra mọi API đều chống gửi lặp: cơ chế này đang nằm ở API tạo giao dịch. Bản thân endpoint còn có ràng buộc duy nhất trong database; không khẳng định mọi yêu cầu đồng thời đều nhận cùng một phản hồi thành công.
+`Idempotency-Key` là header tùy chọn ở API tạo giao dịch. Gửi lại cùng khóa và cùng nội dung (SHA-256) sẽ trả lại giao dịch đã có; cùng khóa nhưng nội dung khác trả `409`. Khi hai yêu cầu cùng khóa đến đồng thời, nhánh bắt `IntegrityError` từ ràng buộc `UNIQUE(user_id, request_key)` sẽ `ROLLBACK`, mở transaction mới đọc lại bản đã ghi để trả cùng `id` (hoặc `409` nếu hash khác). Đây là lớp chống trùng đầu tiên trong cơ chế **chống trùng 3 lớp**: Ledger (`Idempotency-Key`), Planning (`alerts` theo `(budget_id, threshold)`), và Recurring (`notifications.dedup_key` với `INSERT IGNORE`).
 
 #### Hủy và điều chỉnh mà vẫn giữ lịch sử
 
@@ -209,7 +209,7 @@ Mã hiện tại không kiểm tra số dư đủ trước khi ghi chi hoặc ch
 | `POST /transactions/{id}/adjust` | Đảo giao dịch cũ và thêm bản thay thế |
 | `POST /transfers` | Chuyển giữa hai ví cùng tiền tệ |
 
-Hai API nội bộ cần nhận biết: `GET /internal/transactions/{user_id}` cung cấp lịch sử cho dịch vụ khác; `POST /internal/dispatch` gửi việc đang chờ sang Planning. Chúng yêu cầu `X-Service-Key`, không dành cho giao diện người dùng gọi trực tiếp. Lịch sử nội bộ trả từng trang 500 dòng; bên gọi đọc tiếp bằng `offset`.
+Ba API nội bộ/quản trị cần nhận biết: `GET /internal/transactions/{user_id}` cung cấp lịch sử phân trang (500 dòng/`offset`) cho Reporting và Recurring; `GET /internal/expense-totals/{user_id}` tính `SUM(amount_minor)` trực tiếp bằng SQL để Planning đánh giá ngân sách gọn nhẹ; `POST /internal/dispatch` gửi sự kiện chờ sang Planning (yêu cầu `X-Service-Key`). Ngoài ra, admin có `POST /admin/pending-events/{id}/retry` để đặt lại `attempts=0` cho sự kiện đã quá số lần thử.
 
 #### Thứ tự đọc mã Ledger
 
@@ -336,11 +336,11 @@ API nội bộ `/internal/notifications` nhận thông báo từ Planning; `/int
 
 ### Luồng liên kết giữa hai dịch vụ
 
-Ledger ghi khoản chi → bảng `pending_events` có việc chưa gửi → runner gọi `/internal/dispatch` → Ledger gom việc theo người dùng → Planning tính lại ngân sách → Recurring lưu thông báo → Ledger đánh dấu việc đã gửi khi lời gọi đánh giá thành công.
+Ledger ghi khoản chi → bảng `pending_events` có việc chưa gửi → runner/dispatcher gọi `/internal/dispatch` → Ledger giữ khóa MySQL `GET_LOCK('ledger_dispatch', 0)` (không chạy chồng) và chạy truy vấn DB qua `run_in_threadpool` → gom việc theo người dùng → Planning tính ngân sách qua `/internal/expense-totals/{user_id}` → Recurring lưu thông báo bằng `INSERT IGNORE` (theo `dedup_key`) và đẩy sự kiện SSE qua `GET /notifications/stream` → Ledger đánh dấu `sent=1`.
 
-Nếu một lời gọi trong quá trình dispatch phát sinh lỗi, Ledger giữ việc chưa gửi và ghi `last_error` để lần sau thử lại. Phản hồi `processed` của dispatch hiện đếm số việc được lấy ra xử lý, không phải số thông báo đã gửi thành công. Cơ chế này giúp tách thao tác ghi tiền khỏi việc chờ gửi cảnh báo, nhưng chưa phải hệ thống hàng đợi có broker độc lập.
+Nếu lời gọi sang Planning lỗi, Ledger tăng `attempts` và đẩy `next_try_at = NOW() + 30 * 2^attempts` giây (tối đa `attempts < 5`), ghi `last_error` tối đa 300 ký tự. Nhờ chỉ mục `(sent, next_try_at, id)`, sự kiện lỗi không chặn các sự kiện phía sau; sau 5 lần lỗi sự kiện nằm yên để admin xem và bấm thử lại nếu cần. Chuỗi này tạo thành **outbox + retry có giới hạn + chống trùng 3 lớp** (Ledger `Idempotency-Key` → Planning `alerts` → Recurring `dedup_key`).
 
-Trong chế độ chạy toàn bộ, runner bắt đầu kiểm tra sau khoảng 5 giây, rồi đặt lượt tiếp theo khoảng 30 giây sau khi lượt hiện tại kết thúc. Vì thế không hứa thông báo xuất hiện tức thì hoặc đúng tuyệt đối sau 30 giây. Chạy bằng `--service` không kích hoạt vòng kiểm tra này.
+Trong chế độ chạy toàn bộ, `DISPATCH_INTERVAL` mặc định là 5 giây. Giao diện Next.js mở `EventSource` tới `/api/recurring/notifications/stream` (proxy truyền thẳng stream không áp timeout 15 giây) để cập nhật badge chưa đọc và danh sách thông báo theo thời gian thực. Chạy bằng `--service` không kích hoạt vòng dispatch nền.
 
 ### Lời trình bày mẫu của người thứ hai
 

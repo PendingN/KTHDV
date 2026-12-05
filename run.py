@@ -132,6 +132,9 @@ def main():
             if name in MEMBERS["1"]:
                 app = importlib.import_module(f"python.{name}.main").app
                 initialize(name, app.state.schema)
+                on_migrate = getattr(app.state, "on_migrate", None)
+                if on_migrate is not None:
+                    on_migrate()
             else:
                 subprocess.run(command(name, setup=True), cwd=ROOT, check=True)
         print("Đã tạo database MySQL cho các service được chọn.", flush=True)
@@ -190,8 +193,15 @@ def main():
         if frontend:
             processes.append(subprocess.Popen(frontend, cwd=ROOT / "template"))
             print(f"user: http://{connect_host}:{os.getenv('FRONTEND_PORT', '3000')}", flush=True)
-        print("Ctrl+C để dừng. Runner kiểm tra cảnh báo/lịch nhắc của phần đang chạy mỗi 30 giây.", flush=True)
-        next_check = time.monotonic() + 5
+        raw_interval = os.getenv("DISPATCH_INTERVAL", "5").strip()
+        try:
+            dispatch_interval = float(raw_interval)
+        except ValueError:
+            dispatch_interval = 5.0
+        if dispatch_interval <= 0:
+            dispatch_interval = 5.0
+        print(f"Ctrl+C để dừng. Runner kiểm tra cảnh báo/lịch nhắc của phần đang chạy mỗi {dispatch_interval:g} giây.", flush=True)
+        next_check = time.monotonic() + min(5.0, dispatch_interval)
         with httpx.Client(timeout=15, trust_env=False) as client:
             while all(process.poll() is None for process in processes):
                 if not args.service and time.monotonic() >= next_check:
@@ -204,7 +214,7 @@ def main():
                             result.raise_for_status()
                         except httpx.HTTPError:
                             print("Một lượt kiểm tra chưa hoàn tất; sẽ thử lại.", flush=True)
-                    next_check = time.monotonic() + 30
+                    next_check = time.monotonic() + dispatch_interval
                 time.sleep(0.5)
         raise SystemExit("Một service đã dừng. Kiểm tra MySQL hoặc cổng đang bị chiếm.")
     except KeyboardInterrupt:

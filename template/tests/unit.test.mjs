@@ -21,6 +21,7 @@ test("Only user routes and matching methods are allowed", () => {
     ["ledger", "/transactions/12/adjust", "POST"],
     ["planning", "/goals/2/contributions", "POST"],
     ["recurring", "/notifications/3/read", "PATCH"],
+    ["recurring", "/notifications/stream", "GET"],
     ["fx", "/convert", "POST"],
     ["reporting", "/reports.csv", "GET"],
   ])
@@ -31,6 +32,7 @@ test("Only user routes and matching methods are allowed", () => {
     ["ledger", "/admin/data", "GET"],
     ["fx", "/rates", "POST"],
     ["recurring", "/subscriptions/0", "DELETE"],
+    ["recurring", "/notifications/stream", "POST"],
     ["planning", "/goals/../internal/evaluate/1", "POST"],
     ["__proto__", "/users", "POST"],
     ["constructor", "/wallets", "GET"],
