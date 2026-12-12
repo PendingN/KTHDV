@@ -88,11 +88,20 @@ const vnd = (minor) => Number(minor).toLocaleString('vi-VN') + ' ₫';
 
 // Kiểm tra đơn: 3 ô bắt buộc (loại, nội dung, số tiền), ảnh chứng từ không bắt buộc.
 export function requestValues(body) {
-  fields(body, ['kind', 'content', 'amount', 'attachment', 'attachment_name', 'password', 'evidence'], ['kind', 'content', 'amount', 'password']);
+  fields(body, ['kind', 'content', 'amount', 'currency', 'attachment', 'attachment_name', 'password', 'evidence'], ['kind', 'content', 'amount', 'password']);
+  // Đơn công tác nước ngoài có thể nhập bằng USD; máy chủ tự quy ra VND theo tỷ giá của FX.
+  const unit = body.currency ?? 'VND';
+  requireThat(REQUEST_CURRENCIES.includes(unit), 'Chỉ nhận đơn bằng VND hoặc USD');
   requireThat(Object.hasOwn(KINDS, body.kind), 'Loại đề nghị không hợp lệ (travel, purchase, entertain, other)');
   const content = text(body.content, 300);
   requireThat(content.length >= 5, 'Nội dung cần ghi rõ (ít nhất 5 ký tự)');
-  const amount = money(body.amount, 'VND');
+  // Sổ sách công ty chỉ dùng VND; số USD (đơn vị cent) chỉ để quy đổi, không đi vào Ledger.
+  let amount;
+  if (unit === 'USD') {
+    const m = /^(0|[1-9]\d{0,8})(?:\.(\d{1,2}))?$/.exec(String(body.amount).trim());
+    requireThat(m, 'Số tiền USD không hợp lệ (ví dụ 1200 hoặc 1200.50)');
+    amount = Number(m[1]) * 100 + Number((m[2] || '').padEnd(2, '0'));
+  } else amount = money(body.amount, 'VND');
   requireThat(amount > 0, 'Số tiền phải lớn hơn 0');
   let attachment = null;
   if (body.attachment !== undefined && body.attachment !== null && body.attachment !== '') {
@@ -102,7 +111,22 @@ export function requestValues(body) {
     );
     attachment = { data: body.attachment, name: body.attachment_name ? text(body.attachment_name, 120) : 'chung-tu' };
   }
-  return { kind: body.kind, content, amount, attachment };
+  return { kind: body.kind, content, amount, currency: unit, attachment };
+}
+export const REQUEST_CURRENCIES = ['VND', 'USD'];
+// Số tiền ngoại tệ (đơn vị nhỏ nhất, 2 số lẻ) thành chuỗi thập phân để gửi FX.
+export const decimalOf = (minor) => `${Math.floor(minor / 100)}.${String(minor % 100).padStart(2, '0')}`;
+// Hỏi FX tỷ giá ngày hôm nay; FX chưa có tỷ giá thì báo rõ để admin nhập.
+async function toVnd(user, currencyCode, minor) {
+  let quote;
+  try {
+    quote = await peer('fx', 'POST', '/convert', user.token, { base: currencyCode, quote: 'VND', amount: decimalOf(minor), as_of: today() });
+  } catch (error) {
+    requireThat(false, `Chưa quy đổi được ${currencyCode} sang VND: ${error.message || 'FX tạm ngừng'}`, error.status === 404 ? 409 : 503);
+  }
+  const vndMinor = Number(String(quote.converted_amount).split('.')[0]);
+  requireThat(Number.isSafeInteger(vndMinor) && vndMinor > 0, 'Tỷ giá trả về không hợp lệ');
+  return { amount_minor: vndMinor, rate: String(quote.rate), effective_on: String(quote.effective_on).slice(0, 10) };
 }
 
 // Đơn do hệ thống tự tạo (chi phí định kỳ): người tạo là "Hệ thống", id 0.
@@ -232,9 +256,10 @@ async function announce(request, actorName) {
 // Đơn kèm nguồn gốc nếu do hệ thống tự tạo (bảng request_sources).
 const SELECT_REQUEST =
   'SELECT r.*,s.source,s.reason AS auto_reason,s.subscription_id,s.due_on AS auto_due_on,s.period AS auto_period,s.category_id AS auto_category_id,' +
-  'p.approver_level,p.need_chief,p.rule_min_minor,a.user_id AS assignee_id,a.user_name AS assignee_name,a.claimed_at' +
+  'p.approver_level,p.need_chief,p.rule_min_minor,a.user_id AS assignee_id,a.user_name AS assignee_name,a.claimed_at,' +
+  'f.currency AS fx_currency,f.amount_minor AS fx_amount_minor,f.rate AS fx_rate,f.effective_on AS fx_effective_on' +
   ' FROM requests r LEFT JOIN request_sources s ON s.request_id=r.id LEFT JOIN request_policy p ON p.request_id=r.id' +
-  ' LEFT JOIN request_assignments a ON a.request_id=r.id';
+  ' LEFT JOIN request_assignments a ON a.request_id=r.id LEFT JOIN request_fx f ON f.request_id=r.id';
 // Tạo đơn mới kèm kế hoạch ký (lưu riêng để đổi quy tắc sau này không ảnh hưởng đơn cũ).
 async function insertRequest(db, values, plan) {
   const row = await query(
@@ -436,7 +461,7 @@ async function listRequests(pool, user, scope) {
   return query(pool, base + ' WHERE r.requester_id=? ORDER BY r.id DESC', [user.id]);
 }
 // Tra cứu toàn bộ đơn có lọc và phân trang ở máy chủ (dùng khi có nhiều nhân viên, nhiều đơn).
-async function searchRequests(pool, user, params) {
+function searchWhere(user, params) {
   const where = [],
     args = [];
   if (FINANCE_ROLES.includes(user.role)) {
@@ -471,12 +496,113 @@ async function searchRequests(pool, user, params) {
       args.push(`%${q}%`, `%${q}%`);
     }
   }
+  // Lọc theo ngày tạo đơn và ngày chi tiền (dùng cho tra cứu và xuất Excel).
+  for (const [key, op] of [['from', '>='], ['to', '<=']]) {
+    const v = params.get(key);
+    if (v) {
+      where.push(`r.created_on${op}?`);
+      args.push(date(v));
+    }
+  }
+  const paidFrom = params.get('paid_from'),
+    paidTo = params.get('paid_to');
+  if (paidFrom || paidTo) {
+    where.push(
+      "EXISTS(SELECT 1 FROM request_events pe WHERE pe.request_id=r.id AND pe.action='pay' AND pe.created_at>=? AND pe.created_at<DATE_ADD(?, INTERVAL 1 DAY))",
+    );
+    args.push(date(paidFrom || '2000-01-01'), date(paidTo || '2999-12-31'));
+  }
+  return { where, args };
+}
+async function searchRequests(pool, user, params) {
+  const { where, args } = searchWhere(user, params);
   const size = Math.min(100, Math.max(1, Number(params.get('size')) || 20));
   const page = Math.max(1, Number(params.get('page')) || 1);
   const sql = where.length ? ' WHERE ' + where.join(' AND ') : '';
   const total = Number((await query(pool, 'SELECT COUNT(*) AS n FROM requests r' + sql, args))[0].n);
   const items = await query(pool, SELECT_REQUEST + sql + ` ORDER BY r.id DESC LIMIT ${size} OFFSET ${(page - 1) * size}`, args);
   return { items, total, page, size };
+}
+// Xuất danh sách đơn ra Excel: tối đa 5000 dòng, kèm ai duyệt, ai chi, ngày chi, quyết toán.
+const EXPORT_LIMIT = 5000;
+async function exportRequests(pool, user, params) {
+  requireThat(FINANCE_ROLES.includes(user.role) || user.role === 'manager', 'Chỉ bộ phận tài chính hoặc trưởng phòng xuất danh sách', 403);
+  const { where, args } = searchWhere(user, params);
+  const sql = where.length ? ' WHERE ' + where.join(' AND ') : '';
+  const rows = await query(pool, SELECT_REQUEST + sql + ` ORDER BY r.id DESC LIMIT ${EXPORT_LIMIT + 1}`, args);
+  const truncated = rows.length > EXPORT_LIMIT;
+  const items = rows.slice(0, EXPORT_LIMIT).map(withLabel);
+  const byId = new Map(items.map((r) => [r.id, r]));
+  if (items.length) {
+    const events = await query(
+      pool,
+      `SELECT request_id,action,actor_name,comment,created_at FROM request_events WHERE request_id IN (${items.map(() => '?').join(',')}) ORDER BY id`,
+      items.map((r) => r.id),
+    );
+    for (const e of events) {
+      const r = byId.get(e.request_id);
+      if (e.action === 'approve') (r.approved_by ??= []).push(e.actor_name);
+      if (e.action === 'pay') Object.assign(r, { paid_by: e.actor_name, paid_at: e.created_at, pay_note: e.comment });
+      if (e.action === 'settle') Object.assign(r, { settled_by: e.actor_name, settled_at: e.created_at });
+    }
+  }
+  return { items, total: items.length, truncated };
+}
+
+// Tình hình ngân sách: đã chi (Ledger) + đang chờ chi (đơn chưa chi) so với hạn mức.
+// near = chạm ngưỡng cảnh báo, over = vượt hạn mức nếu duyệt hết các đơn đang chờ.
+const OPEN_STATUSES = ['pending_manager', 'pending_director', 'pending_chief', 'approved'];
+async function budgetStatus(pool, user, departmentId, on = today()) {
+  let budgets;
+  if (FINANCE_ROLES.includes(user.role) || user.role === 'system') {
+    budgets = departmentId
+      ? await query(pool, 'SELECT * FROM budgets WHERE active=1 AND department_id=? AND start_on<=? AND end_on>=? ORDER BY department_id,id', [departmentId, on, on])
+      : await query(pool, 'SELECT * FROM budgets WHERE active=1 AND start_on<=? AND end_on>=? ORDER BY department_id,id', [on, on]);
+  } else {
+    requireThat(user.role === 'manager' && user.department_id != null, 'Chỉ bộ phận tài chính hoặc trưởng phòng xem ngân sách', 403);
+    budgets = await query(pool, 'SELECT * FROM budgets WHERE active=1 AND department_id=? AND start_on<=? AND end_on>=? ORDER BY id', [user.department_id, on, on]);
+  }
+  if (!budgets.length) return [];
+  await usage(budgets);
+  const codeToId = new Map((await peer('ledger', 'GET', '/internal/categories')).map((c) => [c.code, c.id]));
+  const depts = [...new Set(budgets.map((b) => b.department_id))];
+  const open = await query(
+    pool,
+    SELECT_REQUEST + ` WHERE r.status IN (${OPEN_STATUSES.map(() => '?').join(',')}) AND r.department_id IN (${depts.map(() => '?').join(',')})`,
+    [...OPEN_STATUSES, ...depts],
+  );
+  return budgets.map((b) => {
+    const pending = open.filter(
+      (o) => o.department_id === b.department_id && (o.auto_category_id != null ? Number(o.auto_category_id) : codeToId.get(KINDS[o.kind]?.category)) === b.category_id,
+    );
+    const committed = pending.reduce((sum, o) => sum + Number(o.amount_minor), 0);
+    const projected = Number(b.spent_minor) + committed;
+    const limit = Number(b.limit_minor);
+    const percent = limit ? Math.round((projected * 1000) / limit) / 10 : 0;
+    return {
+      id: b.id, name: b.name, department_id: b.department_id, category_id: b.category_id, threshold: b.threshold,
+      start_on: b.start_on, end_on: b.end_on, limit_minor: limit, spent_minor: Number(b.spent_minor),
+      committed_minor: committed, pending_count: pending.length, projected_minor: projected,
+      remaining_minor: limit - projected, used_percent: b.used_percent, projected_percent: percent,
+      level: projected > limit ? 'over' : percent >= b.threshold ? 'near' : 'ok',
+    };
+  });
+}
+// Sau khi có đơn mới: phòng sắp vượt hoặc sẽ vượt ngân sách thì báo trưởng phòng, kế toán trưởng và kế toán (mỗi mức một lần).
+async function warnBudget(pool, request) {
+  try {
+    const list = await budgetStatus(pool, SYSTEM_USER, request.department_id);
+    for (const b of list.filter((x) => x.level !== 'ok')) {
+      const people = [...(await contacts('manager', request.department_id)), ...(await contacts('chief')), ...(await contacts('accountant'))];
+      const text =
+        b.level === 'over'
+          ? `Cảnh báo: ${b.name} sẽ VƯỢT ngân sách nếu duyệt hết ${b.pending_count} đơn đang chờ (${b.projected_percent}% hạn mức). Mới nhất: DN-${request.id}.`
+          : `Ngân sách ${b.name} sắp hết: đã chi và đang chờ chi ${b.projected_percent}% (ngưỡng ${b.threshold}%). Mới nhất: DN-${request.id}.`;
+      await notify(people.map((p) => p.id), text, `budget-${b.level}:${b.id}`);
+    }
+  } catch {
+    /* cảnh báo không được làm hỏng việc gửi đơn */
+  }
 }
 const withLabel = (r) => ({
   ...r,
@@ -567,6 +693,11 @@ export async function handler({ route, method, body, user, pool, url, client = {
     const dept = url.searchParams.get('department_id');
     return usage(await visibleBudgets(pool, user, dept ? integer(Number(dept)) : null));
   }
+  if (route === '/budgets/status' && method === 'GET') {
+    const dept = url.searchParams.get('department_id');
+    const on = url.searchParams.get('on');
+    return budgetStatus(pool, user, dept ? integer(Number(dept)) : null, on ? date(on) : today());
+  }
   if (route === '/budgets/evaluate' && method === 'POST') {
     allow(user, FINANCE_ROLES);
     const departments = await query(pool, 'SELECT DISTINCT department_id FROM budgets WHERE active=1');
@@ -614,16 +745,24 @@ export async function handler({ route, method, body, user, pool, url, client = {
     const v = requestValues(body);
     const image = evidence(body.evidence);
     await verifyPassword(user, body.password);
+    const fx = v.currency === 'VND' ? null : await toVnd(user, v.currency, v.amount);
+    const vndAmount = fx ? fx.amount_minor : v.amount;
     const created = await transaction(pool, async (db) => {
-      const routed = await routePlan(planFor(await loadRules(db), user.role, v.amount), user.department_id);
-      const row = await insertRequest(db, [user.id, user.name || user.email, user.role, user.department_id, v.kind, v.content, v.amount, 'VND', v.attachment ? 1 : 0], routed.plan);
+      const routed = await routePlan(planFor(await loadRules(db), user.role, vndAmount), user.department_id);
+      const row = await insertRequest(db, [user.id, user.name || user.email, user.role, user.department_id, v.kind, v.content, vndAmount, 'VND', v.attachment ? 1 : 0], routed.plan);
+      if (fx)
+        await query(db, 'INSERT INTO request_fx(request_id,currency,amount_minor,rate,effective_on) VALUES(?,?,?,?,?)', [
+          row.insertId, v.currency, v.amount, fx.rate, fx.effective_on,
+        ]);
       if (v.attachment) await query(db, 'INSERT INTO request_attachments(request_id,name,file) VALUES(?,?,?)', [row.insertId, v.attachment.name, v.attachment.data]);
       await logEvent(db, row.insertId, user, 'submit', routed.note, client, image);
       return loadRequest(db, row.insertId);
     });
     await announce(created);
+    await warnBudget(pool, created);
     return { status: 201, data: withLabel(created) };
   }
+  if (route === '/requests/export' && method === 'GET') return exportRequests(pool, user, url.searchParams);
   if (route === '/requests' && method === 'GET') {
     const scope = url.searchParams.get('scope') || 'mine';
     if (scope === 'all' && url.searchParams.has('page')) {

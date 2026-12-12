@@ -76,12 +76,6 @@
       "method": "PATCH",
       "path": "/notifications/{id}/read",
       "body": null
-    },
-    {
-      "label": "Gợi ý khoản chi lặp lại",
-      "method": "GET",
-      "path": "/suggestions",
-      "body": null
     }
   ]
 }

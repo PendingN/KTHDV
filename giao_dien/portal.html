@@ -217,6 +217,29 @@ body.locked{overflow:hidden}
 .paper .sg-p{font-weight:bold}.paper .sg-d{font-size:10.5pt;font-style:italic}
 .paper .att{margin-top:26px;page-break-before:always}.paper .att img{max-width:100%;max-height:600px;border:1px solid #999}
 .paper .log{margin-top:26px;border-top:1px solid #999;padding-top:8px;font-size:10.5pt}.paper .log .hist{color:#333;font-size:10.5pt}.paper .log .hist b{color:#000}
+.btn-sm{padding:5px 14px;font-size:13px}
+.grow{flex:1}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:4px 0 18px}
+.tile{background:var(--soft);border-radius:12px;padding:12px 14px}.tile span{display:block;font-size:12px;color:var(--muted)}.tile b{font-size:18px;font-variant-numeric:tabular-nums}
+.tile.warn{background:var(--warn-soft)}.tile.warn b{color:var(--warn)}
+h2.sec{font-size:15px;margin:18px 0 10px}.sec-head{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}
+.chart{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px 16px}
+.legend{display:flex;gap:16px;font-size:12.5px;color:var(--muted);margin-bottom:8px}.legend span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:12px;height:12px;border-radius:3px;display:inline-block}.sw.now,.cb.now{background:#5a3fc0}.sw.before,.cb.before{background:#2a9d8f}
+.cb-row{display:grid;grid-template-columns:200px 1fr;gap:12px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}.cb-row:first-of-type{border-top:0}
+.cb-name b{font-size:13.5px}.cb-bars{display:flex;flex-direction:column;gap:2px}
+.cb-line{display:flex;align-items:center;gap:8px;min-height:16px}.cb{height:12px;border-radius:0 4px 4px 0;display:block;transition:opacity .15s}.cb:hover{opacity:.8}
+.cb-v{font-size:12px;color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}
+.bud{display:flex;flex-direction:column;gap:12px}.bud-row{border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+.bud-top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.bud-bar{position:relative;height:12px;background:var(--soft);border-radius:6px;margin:8px 0 6px;display:flex;overflow:visible}
+.bud-bar .spent{background:#5a3fc0;height:100%;border-radius:6px 0 0 6px}.bud-bar .pend{height:100%;background:repeating-linear-gradient(135deg,#a594e6 0 4px,#d8cff7 4px 8px);margin-left:2px}
+.bud-bar .limit{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--ink);margin-left:-1px}
+.lab-row{display:flex;align-items:center;justify-content:space-between;gap:8px}.lab-row label{margin:0}.seg-sm button{padding:1px 10px;font-size:12px}
+.head>div{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end}.head input[type=month]{width:auto;padding:7px 10px}
+.bud .sub{max-width:none;white-space:normal}
+.fx-line{font-size:12.5px;color:var(--muted);margin-top:4px}
+@media (max-width:700px){.cb-row{grid-template-columns:1fr}}
 @media print{body>*:not(.doc-bg){display:none!important}.doc-bg{position:static;background:none;padding:0;display:block}.doc-bar,.log button{display:none!important}.paper{box-shadow:none;padding:0;min-height:0}@page{size:A4;margin:18mm 20mm}}
 .modal.viewer{max-width:820px}
 /* Làm việc nhiều người: thanh tìm kiếm, thời gian chờ, chọn nhiều đơn, người xử lý */
@@ -468,6 +491,7 @@ const ICONS = {
   yes: '<path d="M5 12l5 5 9-10"/>',
   no: '<path d="M6 6l12 12M18 6L6 18"/>',
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  report: '<path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/>',
   clip: '<path d="M21 11l-8.5 8.5a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 7"/>',
 };
 const icon = name => { const t = document.createElement('template'); t.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`; return t.content.firstChild; };
@@ -477,12 +501,13 @@ const isBoss = () => ['manager', 'director', 'chief', 'admin'].includes(me?.role
 const isAccountant = () => ['accountant', 'admin'].includes(me?.role);
 const home = () => isAccountant() && me.role !== 'admin' ? 'pay' : isBoss() ? 'approve' : 'mine';
 const currentPage = () => location.hash.slice(1).split('/')[0] || home();
-const SECTION = {approve: 'approve', history: 'approve', pay: 'pay', paid: 'pay', recurring: 'pay', mine: 'mine', new: 'mine', notifications: 'notifications'};
+const SECTION = {approve: 'approve', history: 'approve', pay: 'pay', paid: 'pay', recurring: 'pay', mine: 'mine', new: 'mine', report: 'report', notifications: 'notifications'};
 function renderNav() {
   const section = SECTION[currentPage()] || home();
   const items = [];
   if (isBoss()) items.push(['approve', 'Duyệt đề nghị', counts.approve]);
   if (isAccountant()) items.push(['pay', 'Chi tiền', counts.pay]);
+  if (canReport()) items.push(['report', 'Báo cáo']);
   items.push(['mine', 'Đề nghị của tôi'], ['notifications', 'Thông báo', counts.unread]);
   $('#nav').replaceChildren(...items.map(([id, label, n]) => h('a', {href: '#' + id, 'aria-current': section === id ? 'page' : null}, icon(id), h('span', {text: label}), n ? h('span', {class: 'n', text: n}) : null)));
 }
@@ -514,6 +539,7 @@ async function route() {
     if ((p === 'approve' || p === 'history') && isBoss()) await renderApprove(p === 'history');
     else if ((p === 'pay' || p === 'paid') && isAccountant()) await renderPay(p === 'paid');
     else if (p === 'recurring' && isAccountant()) await renderRecurring();
+    else if (p === 'report' && canReport()) await renderReport();
     else if (p === 'notifications') await renderNotifications();
     else await renderMine(p === 'new');
   } catch (e) { $('#main').replaceChildren(h('div', {class: 'sheet'}, msg(e.message))); }
@@ -758,11 +784,6 @@ async function fullView(r, trigger) {
   try { d = await api('planning', '/requests/' + r.id); } catch (e) { return toast(e.message, 'err'); }
   let file = null;
   if (Number(d.has_attachment)) { try { file = await api('planning', `/requests/${d.id}/attachment`); } catch { file = null; } }
-  const bg = h('div', {class: 'modal-bg doc-bg'});
-  const back = trigger || document.activeElement;
-  const close = () => { bg.remove(); document.removeEventListener('keydown', onKey, true); document.body.classList.remove('locked'); if (back?.isConnected) back.focus(); };
-  const onKey = e => { if (e.key === 'Escape' && document.body.lastElementChild === bg) { e.preventDefault(); close(); } };
-  const then = fn => () => { close(); fn(); };
   const ev = d.events || [];
   const submit = ev.find(e => e.action === 'submit');
   const approvals = ev.filter(e => e.action === 'approve');
@@ -795,7 +816,8 @@ async function fullView(r, trigger) {
     line('Loại đề nghị: ', d.kind_label),
     line('Nội dung: ', d.content),
     d.auto ? line('Hạn thanh toán: ', dmy(d.auto_due_on)) : null,
-    line('Số tiền đề nghị: ', h('b', {text: vnd(d.amount_minor)})),
+    d.fx_currency ? line('Số tiền ngoại tệ: ', h('b', {text: fxMoney(d.fx_amount_minor, d.fx_currency)}), ` × tỷ giá ${Number(d.fx_rate).toLocaleString('vi-VN')} (ngày ${dmy(d.fx_effective_on)})`) : null,
+    line(d.fx_currency ? 'Quy đổi thành: ' : 'Số tiền đề nghị: ', h('b', {text: vnd(d.amount_minor)})),
     line('Bằng chữ: ', h('i', {text: moneyWords(d.amount_minor) + './.'})),
     d.actual_minor != null ? line('Số tiền thực chi (quyết toán): ', h('b', {text: vnd(d.actual_minor)}), h('i', {text: ` (${moneyWords(d.actual_minor)})`})) : null,
     d.auto ? line('Lý do lập đơn: ', d.auto_reason) : null,
@@ -810,27 +832,20 @@ async function fullView(r, trigger) {
     file && file.file.startsWith('data:image') ? h('div', {class: 'att'}, h('p', {class: 'lb', text: 'Phụ lục: chứng từ đính kèm'}), h('img', {src: file.file, alt: 'Chứng từ'})) : null,
     h('div', {class: 'log'}, h('p', {class: 'lb', text: 'Nhật ký xác thực điện tử'}), histList(d)));
   const docName = code(d) + (d.auto ? '_de_nghi_thanh_toan' : '_de_nghi_kinh_phi');
-  const word = () => {
-    const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"><title>${code(d)}</title><style>${DOC_CSS}</style></head><body>${paper.outerHTML.replace(/<button[^>]*>.*?<\/button>/g, '')}</body></html>`;
-    const a = h('a', {href: URL.createObjectURL(new Blob(['﻿', html], {type: 'application/msword'})), download: docName + '.doc'});
-    document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
-  };
+  const excel = async () => saveXlsx(docName, [
+    {name: 'Giấy đề nghị', title: (d.auto ? 'GIẤY ĐỀ NGHỊ THANH TOÁN ' : 'GIẤY ĐỀ NGHỊ CẤP KINH PHÍ ') + code(d), head: ['Mục', 'Nội dung'], money: [1], rows: [
+      ['Số đơn', code(d)], ['Ngày lập', dmy(d.created_on)], ['Người đề nghị', d.requester_name], ['Bộ phận', deptName(d.department_id)], ['Loại', d.kind_label], ['Nội dung', d.content],
+      ...(d.fx_currency ? [['Số tiền ngoại tệ', fxMoney(d.fx_amount_minor, d.fx_currency)], ['Tỷ giá', `${Number(d.fx_rate).toLocaleString('vi-VN')} (ngày ${dmy(d.fx_effective_on)})`]] : []),
+      ['Số tiền đề nghị (VND)', Number(d.amount_minor)], ['Bằng chữ', moneyWords(d.amount_minor)], ...(d.actual_minor != null ? [['Thực chi (VND)', Number(d.actual_minor)]] : []),
+      ['Tình trạng', SHORT[d.status] || d.status], ['Chứng từ', file ? file.name : 'Không có']]},
+    {name: 'Nhật ký ký duyệt', head: ['Thời gian', 'Thao tác', 'Người thực hiện', 'Vai trò', 'Ý kiến', 'IP', 'Thiết bị'],
+      rows: ev.map(e => [when(e.created_at), ACT[e.action] || e.action, e.actor_name, ROLE[e.actor_role] || e.actor_role, e.comment || '', e.ip || '', e.device || ''])}]);
   const acts = [];
-  if (d.can_cancel && d.auto && isAccountant()) acts.push(h('button', {class: 'btn-danger', text: 'Hủy đơn', onclick: then(() => cancelAuto(d))}));
+  if (d.can_cancel && d.auto && isAccountant()) acts.push(h('button', {class: 'btn-danger', text: 'Hủy đơn', onclick: () => cancelAuto(d)}));
   if (d.can_approve) acts.push(
-    h('button', {class: 'btn-danger', text: 'Từ chối', onclick: then(() => decide(d, 'reject'))}),
-    h('button', {class: 'btn-main', text: 'Duyệt', onclick: then(() => decide(d, 'approve'))}));
-  bg.append(h('div', {class: 'doc-wrap', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Giấy đề nghị ' + code(d)},
-    h('div', {class: 'doc-bar'},
-      h('button', {type: 'button', class: 'm-x', 'aria-label': 'Đóng', text: '×', onclick: close}),
-      h('button', {type: 'button', text: 'In / Lưu PDF', onclick: () => print()}),
-      h('button', {type: 'button', text: 'Tải file Word', onclick: word}),
-      h('span', {class: 'grow'}), ...acts),
-    paper));
-  bg.onmousedown = e => { if (e.target === bg) close(); };
-  document.addEventListener('keydown', onKey, true);
-  document.body.append(bg); document.body.classList.add('locked');
-  $('.m-x', bg).focus();
+    h('button', {class: 'btn-danger', text: 'Từ chối', onclick: () => decide(d, 'reject')}),
+    h('button', {class: 'btn-main', text: 'Duyệt', onclick: () => decide(d, 'approve')}));
+  docModal({label: 'Giấy đề nghị ' + code(d), paper, name: docName, excel, acts, trigger});
 }
 async function cancelAuto(r) {
   const reason = h('input', {id: 'c-why', maxlength: 300, placeholder: 'VD: Kỳ này đã thanh toán trực tiếp', 'data-autofocus': ''});
@@ -842,6 +857,17 @@ async function cancelAuto(r) {
 async function finish(r, text) { lastDone = r.id; eventCache.delete(r.id); toast(text); await refreshCounts(); route(); }
 const checkItems = d => (d.checks || []).map(c => h('span', {class: c.ok === true ? 'y' : c.ok === false ? 'x' : 'q', title: c.label, text: c.detail}));
 const field = (id, label, input) => h('div', {}, h('label', {for: id, text: label}), input);
+// Số USD người dùng gõ: "1200", "1200.50", "1,200.50" hoặc "1.200,50" → số cent.
+function parseUsd(text) {
+  let t = String(text || '').replace(/[\s$]/g, '');
+  if (!t) return 0;
+  const lastSep = Math.max(t.lastIndexOf('.'), t.lastIndexOf(','));
+  let whole = t, frac = '';
+  if (lastSep >= 0 && t.length - lastSep - 1 <= 2 && t.length - lastSep - 1 > 0) { whole = t.slice(0, lastSep); frac = t.slice(lastSep + 1); }
+  whole = whole.replace(/[.,]/g, '');
+  if (!/^\d+$/.test(whole) || !/^\d{0,2}$/.test(frac)) return NaN;
+  return Number(whole) * 100 + Number(frac.padEnd(2, '0') || 0);
+}
 function moneyInput(id, value = '') {
   const input = h('input', {id, class: 'money', inputmode: 'numeric', placeholder: '0', value, autocomplete: 'off'});
   input.addEventListener('input', () => { const v = digits(input.value); input.value = v ? Number(v).toLocaleString('vi-VN') : ''; });
@@ -866,7 +892,7 @@ async function renderMine(showForm) {
     h('td', {}, status(r)),
     h('td', {}, h('b', {text: r.content}), h('div', {class: 'sub', text: `${code(r)} · ${r.kind_label} · ${dmy(r.created_on)}`}),
       r.waiting_on ? h('div', {class: 'sub', style: 'white-space:normal'}, 'Đang chờ: ', h('b', {text: r.waiting_on.names?.length ? r.waiting_on.names.join(', ') + ' (' + r.waiting_on.role + ')' : r.waiting_on.role}), ' · ', ageTag(r)) : null),
-    h('td', {class: 'num', text: vnd(r.actual_minor ?? r.amount_minor)}),
+    h('td', {class: 'num'}, vnd(r.actual_minor ?? r.amount_minor), fxTag(r)),
     h('td', {class: 'hide-m'}, chain(r)),
   ], '', minePanel));
 }
@@ -907,13 +933,24 @@ function readAttachment(file) {
 // Mẫu đơn 3 ô + ảnh chứng từ (không bắt buộc).
 function newForm(closable) {
   const kinds = policy?.kinds || {travel: 'Công tác', purchase: 'Mua sắm', entertain: 'Tiếp khách', other: 'Khác'};
-  let kind = 'travel', file = null, fileName = '', submitted = false;
+  let kind = 'travel', file = null, fileName = '', submitted = false, cur = 'VND', usdRate = null;
   const f = h('form', {class: 'card form', novalidate: true});
   const seg = h('div', {class: 'seg', role: 'radiogroup', 'aria-label': 'Loại đề nghị'});
-  const drawSeg = () => seg.replaceChildren(...Object.entries(kinds).map(([k, label]) => h('button', {type: 'button', role: 'radio', 'aria-checked': String(k === kind), class: k === kind ? 'on' : '', text: label, onclick: () => { kind = k; drawSeg(); }})));
+  const drawSeg = () => seg.replaceChildren(...Object.entries(kinds).map(([k, label]) => h('button', {type: 'button', role: 'radio', 'aria-checked': String(k === kind), class: k === kind ? 'on' : '', text: label, onclick: () => { kind = k; if (k !== 'travel') cur = 'VND'; drawSeg(); drawCur(); update(); }})));
+  // Công tác nước ngoài: nhập bằng USD, hệ thống tự quy ra VND theo tỷ giá hôm nay (chỉ hiện khi đã có tỷ giá).
+  const curSeg = h('span', {class: 'seg seg-sm', role: 'radiogroup', 'aria-label': 'Tiền tệ', hidden: true});
+  const drawCur = () => {
+    curSeg.hidden = !(usdRate && kind === 'travel');
+    curSeg.replaceChildren(...['VND', 'USD'].map(c => h('button', {type: 'button', role: 'radio', 'aria-checked': String(c === cur), class: c === cur ? 'on' : '', text: c,
+      onclick: () => { cur = c; drawCur(); amount.hidden = c !== 'VND'; usd.hidden = c === 'VND'; (c === 'VND' ? amount : usd).focus(); update(); }})));
+  };
   drawSeg();
   const content = h('input', {id: 'n-content', maxlength: 300, placeholder: 'VD: Mua máy in cho phòng Kinh doanh'});
   const amount = moneyInput('n-amount');
+  const usd = h('input', {id: 'n-usd', class: 'money', inputmode: 'decimal', placeholder: 'VD: 1200 hoặc 1200.50', autocomplete: 'off', hidden: true});
+  const fxLine = h('div', {class: 'fx-line'});
+  api('fx', '/convert', {method: 'POST', body: {base: 'USD', quote: 'VND', amount: '1', as_of: today()}})
+    .then(x => { usdRate = {rate: Number(x.rate), on: x.effective_on}; drawCur(); }).catch(() => { usdRate = null; });
   const fileInput = h('input', {id: 'n-file', type: 'file', accept: 'image/*,application/pdf', class: 'visually-hidden'});
   const fileLabel = h('label', {for: 'n-file', class: 'filebox'}, icon('clip'), h('span', {id: 'n-file-text', text: 'Đính kèm ảnh hóa đơn / báo giá (không bắt buộc)'}));
   const fileErr = h('div', {class: 'e'});
@@ -928,7 +965,7 @@ function newForm(closable) {
     h('div', {}, h('label', {text: 'Loại'}), seg),
     h('div', {class: 'grid g2', style: 'margin-top:12px'},
       h('div', {}, h('label', {for: 'n-content', text: 'Nội dung'}), content, err('n-content')),
-      h('div', {}, h('label', {for: 'n-amount', text: 'Số tiền'}), amount, err('n-amount'))),
+      h('div', {}, h('div', {class: 'lab-row'}, h('label', {for: cur === 'VND' ? 'n-amount' : 'n-usd', text: 'Số tiền'}), curSeg), amount, usd, fxLine, err('n-amount'))),
     h('div', {style: 'margin-top:12px'}, fileInput, fileLabel, fileErr),
     h('div', {class: 'foot'}, routeLine,
       h('div', {class: 'foot-btns'}, closable ? h('button', {type: 'button', class: 'btn-quiet', text: 'Đóng', onclick: () => { location.hash = 'mine'; }}) : null,
@@ -938,13 +975,18 @@ function newForm(closable) {
     const v = {content: content.value.trim(), amount: Number(digits(amount.value) || 0)};
     const e = {};
     if (v.content.length < 5) e['n-content'] = 'Ghi rõ nội dung (từ 5 ký tự)';
-    if (!v.amount) e['n-amount'] = 'Nhập số tiền';
+    if (cur === 'USD') {
+      v.cents = parseUsd(usd.value);
+      v.amount = Number.isFinite(v.cents) && usdRate ? Math.round(v.cents * usdRate.rate / 100) : 0;
+      if (!v.cents) e['n-amount'] = 'Nhập số tiền USD, ví dụ 1200 hoặc 1200.50';
+    } else if (!v.amount) e['n-amount'] = 'Nhập số tiền';
     return {v, e};
   };
   const update = () => {
     const {v, e} = read();
     const a = approvers(v.amount);
     routeLine.textContent = (a.length ? 'Người duyệt: ' + a.join(' → ') : 'Không cần duyệt') + ' · sau đó kế toán chi tiền';
+    fxLine.textContent = cur === 'USD' && usdRate ? (v.amount ? `≈ ${vnd(v.amount)} · ` : '') + `tỷ giá ${usdRate.rate.toLocaleString('vi-VN')} ngày ${dmy(usdRate.on)}` : '';
     for (const id of ['n-content', 'n-amount']) { const m = submitted ? e[id] || '' : ''; $('#' + id + '-e', f).textContent = m; $('#' + id, f).setAttribute('aria-invalid', m ? 'true' : 'false'); }
     return {v, e};
   };
@@ -952,17 +994,288 @@ function newForm(closable) {
   f.onsubmit = async ev => {
     ev.preventDefault(); submitted = true;
     const {v, e} = update();
-    const bad = Object.keys(e); if (bad.length) { $('#' + bad[0], f).focus(); return; }
+    const bad = Object.keys(e); if (bad.length) { (bad[0] === 'n-amount' && cur === 'USD' ? usd : $('#' + bad[0], f)).focus(); return; }
     const a = approvers(v.amount);
     const r = await confirmAction({trigger: $('#n-send', f), title: 'Gửi đề nghị kinh phí', lead: `${kinds[kind]} · ${v.content}`,
-      amount: ['Số tiền xin', vnd(v.amount)], rows: [['Người duyệt', a.length ? a.join(' → ') : 'Không cần duyệt'], ['Chứng từ', file ? fileName : 'Không đính kèm']], confirm: 'Gửi',
-      send: x => api('planning', '/requests', {method: 'POST', body: {kind, content: v.content, amount: String(v.amount), ...(file ? {attachment: file, attachment_name: fileName} : {}), ...x}})});
+      amount: ['Số tiền xin', cur === 'USD' ? `${fxMoney(v.cents, 'USD')} ≈ ${vnd(v.amount)}` : vnd(v.amount)],
+      rows: [['Người duyệt', a.length ? a.join(' → ') : 'Không cần duyệt'], ...(cur === 'USD' ? [['Tỷ giá', `${usdRate.rate.toLocaleString('vi-VN')} (máy chủ quy đổi lại khi gửi)`]] : []), ['Chứng từ', file ? fileName : 'Không đính kèm']], confirm: 'Gửi',
+      send: x => api('planning', '/requests', {method: 'POST', body: {kind, content: v.content, ...(cur === 'USD' ? {amount: (v.cents / 100).toFixed(2), currency: 'USD'} : {amount: String(v.amount)}), ...(file ? {attachment: file, attachment_name: fileName} : {}), ...x}})});
     if (!r) return;
     lastDone = r.id; toast('Đã gửi. Bạn sẽ nhận thông báo khi được duyệt.');
     if (location.hash === '#mine') route(); else location.hash = 'mine';
   };
   setTimeout(() => { content.focus(); update(); });
   return f;
+}
+
+// ---------- Xuất file: Excel (.xlsx), Word (.doc), PDF — chỗ nào in được thì tải được file ----------
+function saveFile(name, blob) {
+  // Không gắn link vào trang: phím Esc của khung tài liệu vẫn hoạt động ngay sau khi tải.
+  const a = h('a', {href: URL.createObjectURL(blob), download: name});
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = bytes => { let c = 0xFFFFFFFF; for (const b of bytes) c = CRC_TABLE[(c ^ b) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+// Gói ZIP không nén: đủ cho file .xlsx, không cần thư viện ngoài.
+function zipFiles(files) {
+  const enc = new TextEncoder(), parts = [], dir = [];
+  let offset = 0;
+  for (const [name, content] of files) {
+    const data = typeof content === 'string' ? enc.encode(content) : content, fn = enc.encode(name), crc = crc32(data);
+    const head = new DataView(new ArrayBuffer(30));
+    head.setUint32(0, 0x04034b50, true); head.setUint16(4, 20, true); head.setUint16(6, 0x0800, true); head.setUint16(12, 0x21, true);
+    head.setUint32(14, crc, true); head.setUint32(18, data.length, true); head.setUint32(22, data.length, true); head.setUint16(26, fn.length, true);
+    parts.push(new Uint8Array(head.buffer), fn, data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(14, 0x21, true);
+    c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, fn.length, true); c.setUint32(42, offset, true);
+    dir.push(new Uint8Array(c.buffer), fn);
+    offset += 30 + fn.length + data.length;
+  }
+  const size = dir.reduce((a, x) => a + x.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true); end.setUint32(12, size, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...dir, new Uint8Array(end.buffer)], {type: 'application/zip'});
+}
+const xmlEsc = s => String(s).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').replace(/[<>&"]/g, c => ({'<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;'}[c]));
+const colName = i => { let s = ''; for (let n = i + 1; n; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + (n - 1) % 26) + s; return s; };
+// sheets: [{name, title, subtitle, head: [...], rows: [[...]], money: [cột số tiền], total: [...]}]
+function xlsxBlob(sheets) {
+  const sheetXml = sh => {
+    const out = [];
+    let r = 0;
+    const row = (cells, bold) => {
+      r++;
+      out.push(`<row r="${r}">` + cells.map((v, i) => {
+        if (v === null || v === undefined || v === '') return '';
+        const ref = colName(i) + r;
+        if (typeof v === 'number' && Number.isFinite(v)) return `<c r="${ref}" s="${(sh.money || []).includes(i) ? (bold ? 4 : 2) : bold ? 1 : 0}"><v>${v}</v></c>`;
+        return `<c r="${ref}" t="inlineStr"${bold ? ` s="${bold === 'title' ? 3 : 1}"` : ''}><is><t xml:space="preserve">${xmlEsc(v)}</t></is></c>`;
+      }).join('') + '</row>');
+    };
+    if (sh.title) { row([sh.title], 'title'); if (sh.subtitle) row([sh.subtitle]); row([]); }
+    row(sh.head, true);
+    sh.rows.forEach(x => row(x));
+    if (sh.total) row(sh.total, true);
+    const widths = sh.head.map((hd, i) => Math.min(60, Math.max(String(hd).length, ...sh.rows.slice(0, 500).map(x => String(x[i] ?? '').length)) + 3));
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols><sheetData>${out.join('')}</sheetData></worksheet>`;
+  };
+  const names = sheets.map((s, i) => (s.name || 'Sheet' + (i + 1)).replace(/[\[\]:*?/\\]/g, ' ').slice(0, 31));
+  const NS = 'http://schemas.openxmlformats.org';
+  return zipFiles([
+    ['[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="${NS}/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>`],
+    ['_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${NS}/package/2006/relationships"><Relationship Id="rId1" Type="${NS}/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+    ['xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="${NS}/spreadsheetml/2006/main" xmlns:r="${NS}/officeDocument/2006/relationships"><sheets>${names.map((n, i) => `<sheet name="${xmlEsc(n)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>`],
+    ['xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${NS}/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${NS}/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length + 1}" Type="${NS}/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`],
+    ['xl/styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="${NS}/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0"/></numFmts><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="14"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
+    ...sheets.map((s, i) => [`xl/worksheets/sheet${i + 1}.xml`, sheetXml(s)]),
+  ]);
+}
+const saveXlsx = (name, sheets) => saveFile(name + '.xlsx', new Blob([xlsxBlob(sheets)], {type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+// Word mở được file HTML có khai báo Office; giữ nguyên kiểu chữ Times New Roman của giấy A4.
+function saveWord(name, title, paper) {
+  const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"><title>${xmlEsc(title)}</title><style>${DOC_CSS}</style></head><body>${paper.outerHTML.replace(/<button[^>]*>.*?<\/button>/g, '')}</body></html>`;
+  saveFile(name + '.doc', new Blob(['﻿', html], {type: 'application/msword'}));
+}
+// PDF tải thẳng: chụp tờ A4 bằng html2canvas rồi ghép từng trang vào file PDF (không cần hộp thoại In).
+async function savePdf(name, paper) {
+  const shot = await loadCapture();
+  if (!shot) return toast('Chưa tải được bộ tạo PDF. Bấm "In" rồi chọn "Lưu thành PDF".', 'err');
+  const holder = h('div', {style: 'position:fixed;left:-10000px;top:0;width:794px;background:#fff'});
+  const copy = paper.cloneNode(true);
+  copy.querySelectorAll('button').forEach(b => b.remove());
+  copy.style.cssText = 'box-shadow:none;margin:0;width:794px;min-height:0;padding:56px 64px';
+  holder.append(copy); document.body.append(holder);
+  let canvas;
+  try { canvas = await shot(copy, {scale: 2, backgroundColor: '#ffffff', logging: false}); } finally { holder.remove(); }
+  const W = 595.28, H = 841.89, pagePx = Math.floor(canvas.width * H / W), pages = Math.max(1, Math.ceil(canvas.height / pagePx));
+  const enc = new TextEncoder(), chunks = [], offsets = [];
+  let len = 0;
+  const put = x => { const b = typeof x === 'string' ? enc.encode(x) : x; chunks.push(b); len += b.length; };
+  const obj = (n, ...body) => { offsets[n] = len; put(`${n} 0 obj\n`); body.forEach(put); put('\nendobj\n'); };
+  put('%PDF-1.4\n');
+  obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+  obj(2, `<< /Type /Pages /Kids [${Array.from({length: pages}, (_, i) => `${3 + i * 3} 0 R`).join(' ')}] /Count ${pages} >>`);
+  for (let i = 0; i < pages; i++) {
+    const sh = Math.min(pagePx, canvas.height - i * pagePx);
+    const c = document.createElement('canvas'); c.width = canvas.width; c.height = sh;
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, sh); g.drawImage(canvas, 0, -i * pagePx);
+    const jpg = Uint8Array.from(atob(c.toDataURL('image/jpeg', 0.9).split(',')[1]), ch => ch.charCodeAt(0));
+    const n = 3 + i * 3, hPt = (sh * W / canvas.width).toFixed(2);
+    const draw = `q ${W} 0 0 ${hPt} 0 ${(H - hPt).toFixed(2)} cm /Im${i} Do Q`;
+    obj(n, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /XObject << /Im${i} ${n + 2} 0 R >> >> /Contents ${n + 1} 0 R >>`);
+    obj(n + 1, `<< /Length ${draw.length} >>\nstream\n${draw}\nendstream`);
+    obj(n + 2, `<< /Type /XObject /Subtype /Image /Width ${c.width} /Height ${sh} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`, jpg, '\nendstream');
+  }
+  const count = 3 + pages * 3, xref = len;
+  put(`xref\n0 ${count}\n0000000000 65535 f \n` + offsets.slice(1).map(o => String(o).padStart(10, '0') + ' 00000 n \n').join(''));
+  put(`trailer\n<< /Size ${count} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
+  saveFile(name + '.pdf', new Blob(chunks, {type: 'application/pdf'}));
+}
+// Khung xem tài liệu A4 dùng chung (giấy đề nghị, báo cáo): In, tải PDF, Word, Excel.
+function docModal({label, paper, name, excel, acts = [], trigger}) {
+  const bg = h('div', {class: 'modal-bg doc-bg'});
+  const back = trigger || document.activeElement;
+  const close = () => { bg.remove(); document.removeEventListener('keydown', onKey, true); document.body.classList.remove('locked'); if (back?.isConnected) back.focus(); };
+  const onKey = e => { if (e.key === 'Escape' && document.body.lastElementChild === bg) { e.preventDefault(); close(); } };
+  const busy = fn => async e => { const b = e.currentTarget; b.disabled = true; try { await fn(); } catch (err) { toast(err.message || 'Không xuất được file', 'err'); } finally { b.disabled = false; } };
+  bg.append(h('div', {class: 'doc-wrap', role: 'dialog', 'aria-modal': 'true', 'aria-label': label},
+    h('div', {class: 'doc-bar'},
+      h('button', {type: 'button', class: 'm-x', 'aria-label': 'Đóng', text: '×', onclick: close}),
+      h('button', {type: 'button', text: 'In', onclick: () => print()}),
+      h('button', {type: 'button', text: 'Tải PDF', onclick: busy(() => savePdf(name, paper))}),
+      h('button', {type: 'button', text: 'Tải Word', onclick: () => saveWord(name, label, paper)}),
+      excel ? h('button', {type: 'button', text: 'Tải Excel', onclick: busy(excel)}) : null,
+      h('span', {class: 'grow'}), ...acts.map(a => { const fn = a.onclick; a.onclick = () => { close(); fn(); }; return a; })),
+    paper));
+  bg.onmousedown = e => { if (e.target === bg) close(); };
+  document.addEventListener('keydown', onKey, true);
+  document.body.append(bg); document.body.classList.add('locked');
+  $('.m-x', bg).focus();
+  return close;
+}
+const exportBtn = (text, run) => h('button', {type: 'button', class: 'btn-outline btn-sm', text, onclick: async e => {
+  const b = e.currentTarget; b.disabled = true;
+  try { await run(); } catch (err) { toast(err.message || 'Không xuất được file', 'err'); } finally { b.disabled = false; }
+}});
+// Đơn ngoại tệ: hiện số tiền gốc (USD) bên cạnh số đã quy VND.
+const fxMoney = (minor, cur) => (Number(minor) / 100).toLocaleString('vi-VN', {minimumFractionDigits: 2, maximumFractionDigits: 2}) + ' ' + cur;
+const fxTag = r => r.fx_currency ? h('div', {class: 'sub', title: `Tỷ giá ${Number(r.fx_rate).toLocaleString('vi-VN')} ngày ${dmy(r.fx_effective_on)}`, text: fxMoney(r.fx_amount_minor, r.fx_currency)}) : null;
+// Danh sách đơn ra Excel (lấy từ máy chủ theo đúng bộ lọc đang xem, tối đa 5000 dòng).
+const REQ_HEAD = ['Số đơn', 'Ngày tạo', 'Người đề nghị', 'Phòng', 'Loại', 'Nội dung', 'Ngoại tệ', 'Số tiền (VND)', 'Thực chi (VND)', 'Trạng thái', 'Người duyệt', 'Người xử lý', 'Người chi', 'Ngày chi', 'Ngày quyết toán'];
+const reqRow = r => [code(r), dmy(r.created_on), r.requester_name, deptName(r.department_id), r.kind_label, r.content, r.fx_currency ? fxMoney(r.fx_amount_minor, r.fx_currency) : '',
+  Number(r.amount_minor), r.actual_minor != null ? Number(r.actual_minor) : '', SHORT[r.status] || r.status, (r.approved_by || []).join(', '), r.assignee_name || '', r.paid_by || '', r.paid_at ? when(r.paid_at) : '', r.settled_at ? when(r.settled_at) : ''];
+async function exportRequests(params, name, title, subtitle) {
+  const res = await api('planning', '/requests/export?' + new URLSearchParams(params));
+  if (!res.items.length) return toast('Không có đơn nào để xuất.', 'err');
+  const sum = res.items.reduce((a, r) => a + Number(r.actual_minor ?? r.amount_minor), 0);
+  saveXlsx(name, [{name: 'Danh sách đơn', title, subtitle: subtitle || `Xuất lúc ${new Date().toLocaleString('vi-VN')} bởi ${me.name}` + (res.truncated ? ' · chỉ 5000 đơn mới nhất' : ''),
+    head: REQ_HEAD, rows: res.items.map(reqRow), money: [7, 8], total: ['Tổng', `${res.items.length} đơn`, '', '', '', '', '', res.items.reduce((a, r) => a + Number(r.amount_minor), 0), sum]}]);
+  toast(`Đã xuất ${res.items.length} đơn ra Excel.`);
+}
+
+// ---------- Báo cáo: chi phí theo phòng (tháng này so với tháng trước), ngân sách, đơn đã chi ----------
+const canReport = () => ['accountant', 'chief', 'director', 'admin', 'manager'].includes(me?.role);
+const monthRange = ym => { const [y, m] = ym.split('-').map(Number); const last = new Date(Date.UTC(y, m, 0)).getUTCDate(); return [`${ym}-01`, `${ym}-${String(last).padStart(2, '0')}`]; };
+const prevMonth = ym => { const [y, m] = ym.split('-').map(Number); return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, '0')}`; };
+const monthLabel = ym => `tháng ${Number(ym.slice(5))}/${ym.slice(0, 4)}`;
+const LEVEL = {over: ['bad', '✕', 'Sẽ vượt'], near: ['wait', '!', 'Sắp hết'], ok: ['ok', '✓', 'Còn đủ']};
+const pctChange = (now, before) => before ? Math.round((now - before) * 1000 / before) / 10 : null;
+let reportMonth = '';
+async function loadReport(ym) {
+  const [start, end] = monthRange(ym), [ps, pe] = monthRange(prevMonth(ym));
+  const [cmp, budgets, paid] = await Promise.all([
+    api('reporting', `/compare?start=${start}&end=${end}&previous_start=${ps}&previous_end=${pe}`),
+    api('planning', '/budgets/status').catch(() => []),
+    api('planning', '/requests/export?' + new URLSearchParams({status: 'paid,settled', paid_from: start, paid_to: end})).catch(() => ({items: []})),
+  ]);
+  const ids = [...new Set([...cmp.current.by_department, ...cmp.previous.by_department].map(d => String(d.department_id ?? 0)))];
+  const val = (list, id) => Number(list.find(d => String(d.department_id ?? 0) === id)?.expense_minor || 0);
+  const rows = ids.map(id => ({id, name: [...cmp.current.by_department, ...cmp.previous.by_department].find(d => String(d.department_id ?? 0) === id).name,
+    now: val(cmp.current.by_department, id), before: val(cmp.previous.by_department, id)})).sort((a, b) => b.now - a.now || b.before - a.before);
+  budgets.sort((a, b) => ({over: 0, near: 1, ok: 2}[a.level] - {over: 0, near: 1, ok: 2}[b.level]) || b.projected_percent - a.projected_percent);
+  return {ym, start, end, cmp, rows, budgets, paid: paid.items || [], now: Number(cmp.current.totals.expense_minor), before: Number(cmp.previous.totals.expense_minor)};
+}
+// Biểu đồ thanh ngang: mỗi phòng hai thanh (tháng này đậm, tháng trước nhạt), số tiền ghi ngay cuối thanh, rê chuột xem chi tiết.
+function deptChart(r) {
+  if (!r.rows.length) return h('div', {class: 'empty', text: 'Chưa có khoản chi nào trong hai tháng này.'});
+  const max = Math.max(...r.rows.flatMap(x => [x.now, x.before]), 1);
+  const bar = (v, cls, label, name) => h('div', {class: 'cb-line'},
+    h('span', {class: 'cb ' + cls, style: `width:${Math.max(v ? 0.6 : 0, v * 100 / max)}%`, title: `${name} · ${label}: ${vnd(v)}`}),
+    h('span', {class: 'cb-v', text: v ? vnd(v) : '0 ₫'}));
+  return h('div', {class: 'chart', role: 'img', 'aria-label': 'Chi phí theo phòng, ' + monthLabel(r.ym) + ' so với ' + monthLabel(prevMonth(r.ym))},
+    h('div', {class: 'legend'}, h('span', {}, h('i', {class: 'sw now'}), 'Tháng ' + r.ym.slice(5) + '/' + r.ym.slice(0, 4)), h('span', {}, h('i', {class: 'sw before'}), 'Tháng ' + prevMonth(r.ym).slice(5) + '/' + prevMonth(r.ym).slice(0, 4))),
+    ...r.rows.map(x => {
+      const ch = pctChange(x.now, x.before);
+      return h('div', {class: 'cb-row'},
+        h('div', {class: 'cb-name'}, h('b', {text: x.name}), h('div', {class: 'sub', text: ch === null ? (x.now ? 'Mới phát sinh' : '') : (ch > 0 ? '▲ ' : ch < 0 ? '▼ ' : '') + Math.abs(ch) + '% so với tháng trước'})),
+        h('div', {class: 'cb-bars'}, bar(x.now, 'now', monthLabel(r.ym), x.name), bar(x.before, 'before', monthLabel(prevMonth(r.ym)), x.name)));
+    }));
+}
+function budgetList(list) {
+  if (!list.length) return h('div', {class: 'empty', text: 'Chưa có ngân sách nào đang áp dụng.'});
+  return h('div', {class: 'bud'}, ...list.map(b => {
+    const [tone, mark, text] = LEVEL[b.level];
+    const base = Math.max(b.limit_minor, b.projected_minor, 1);
+    return h('div', {class: 'bud-row'},
+      h('div', {class: 'bud-top'}, h('div', {}, h('b', {text: b.name}), h('div', {class: 'sub', text: `${deptName(b.department_id)} · đến ${dmy(b.end_on)}`})),
+        h('span', {class: 'pill ' + tone, text: `${mark} ${text} · ${b.projected_percent}%`})),
+      h('div', {class: 'bud-bar', title: `Đã chi ${vnd(b.spent_minor)} · Đang chờ chi ${vnd(b.committed_minor)} (${b.pending_count} đơn) · Hạn mức ${vnd(b.limit_minor)}`},
+        h('span', {class: 'spent', style: `width:${b.spent_minor * 100 / base}%`}), h('span', {class: 'pend', style: `width:${b.committed_minor * 100 / base}%`}),
+        h('i', {class: 'limit', style: `left:${b.limit_minor * 100 / base}%`})),
+      h('div', {class: 'sub', text: `Đã chi ${vnd(b.spent_minor)} · Đang chờ chi ${vnd(b.committed_minor)} (${b.pending_count} đơn) · Hạn mức ${vnd(b.limit_minor)} · ` + (b.remaining_minor >= 0 ? `còn ${vnd(b.remaining_minor)}` : `thiếu ${vnd(-b.remaining_minor)}`)}));
+  }));
+}
+function reportSheets(r) {
+  return [
+    {name: 'Tổng hợp', title: 'BÁO CÁO CHI PHÍ ' + monthLabel(r.ym).toUpperCase(), subtitle: `Lập lúc ${new Date().toLocaleString('vi-VN')} bởi ${me.name}`,
+      head: ['Chỉ tiêu', monthLabel(r.ym), monthLabel(prevMonth(r.ym)), 'Chênh lệch'], money: [1, 2, 3],
+      rows: [['Tổng thu', Number(r.cmp.current.totals.income_minor), Number(r.cmp.previous.totals.income_minor), Number(r.cmp.difference_minor.income_minor)],
+        ['Tổng chi', r.now, r.before, r.now - r.before], ['Số đơn đã chi trong tháng', r.paid.length, '', '']]},
+    {name: 'Chi theo phòng', head: ['Phòng', monthLabel(r.ym), monthLabel(prevMonth(r.ym)), 'Chênh lệch', '% thay đổi'], money: [1, 2, 3],
+      rows: r.rows.map(x => [x.name, x.now, x.before, x.now - x.before, pctChange(x.now, x.before) ?? '']), total: ['Tổng', r.now, r.before, r.now - r.before]},
+    {name: 'Ngân sách', head: ['Ngân sách', 'Phòng', 'Hạn mức', 'Đã chi', 'Đang chờ chi', 'Số đơn chờ', 'Còn lại', '% dự kiến', 'Tình trạng', 'Đến ngày'], money: [2, 3, 4, 6],
+      rows: r.budgets.map(b => [b.name, deptName(b.department_id), b.limit_minor, b.spent_minor, b.committed_minor, b.pending_count, b.remaining_minor, b.projected_percent, LEVEL[b.level][2], dmy(b.end_on)])},
+    {name: 'Đơn đã chi', head: REQ_HEAD, rows: r.paid.map(reqRow), money: [7, 8]},
+  ];
+}
+// Bản giấy A4 của báo cáo (để In, tải PDF, Word).
+function reportPaper(r) {
+  const t = (head, rows, right = []) => h('table', {class: 'grid-t'}, h('tr', {}, ...head.map(x => h('th', {text: x}))),
+    ...rows.map(row => h('tr', {}, ...row.map((c, i) => h('td', {class: right.includes(i) ? 'r' : '', text: c})))));
+  const d = new Date();
+  return h('article', {class: 'paper', 'aria-label': 'Báo cáo chi phí ' + monthLabel(r.ym)},
+    h('table', {class: 'hd'}, h('tr', {},
+      h('td', {}, h('div', {class: 'up', text: 'CÔNG TY KTHDV'}), h('div', {class: 'b u', text: 'PHÒNG KẾ TOÁN'})),
+      h('td', {}, h('div', {class: 'b', text: 'CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM'}), h('div', {class: 'b u', text: 'Độc lập - Tự do - Hạnh phúc'}),
+        h('div', {class: 'it', text: `Ngày ${d.getDate()} tháng ${d.getMonth() + 1} năm ${d.getFullYear()}`})))),
+    h('h1', {class: 'tt', text: 'BÁO CÁO CHI PHÍ ' + monthLabel(r.ym).toUpperCase()}),
+    h('p', {class: 'st', text: `(So sánh với ${monthLabel(prevMonth(r.ym))}${me.role === 'manager' ? ' - ' + deptName(me.department_id) : ''})`}),
+    h('p', {class: 'ln'}, h('span', {class: 'lb', text: 'I. Tổng hợp'})),
+    t(['Chỉ tiêu', monthLabel(r.ym), monthLabel(prevMonth(r.ym)), 'Chênh lệch'], [
+      ['Tổng thu', vnd(r.cmp.current.totals.income_minor), vnd(r.cmp.previous.totals.income_minor), vnd(r.cmp.difference_minor.income_minor)],
+      ['Tổng chi', vnd(r.now), vnd(r.before), vnd(r.now - r.before)]], [1, 2, 3]),
+    h('p', {class: 'ln'}, h('span', {class: 'lb', text: 'II. Chi phí theo phòng'})),
+    t(['Phòng', monthLabel(r.ym), monthLabel(prevMonth(r.ym)), 'Thay đổi'], r.rows.map(x => { const c = pctChange(x.now, x.before); return [x.name, vnd(x.now), vnd(x.before), c === null ? '-' : (c > 0 ? '+' : '') + c + '%']; }), [1, 2, 3]),
+    h('p', {class: 'ln'}, h('span', {class: 'lb', text: 'III. Ngân sách đang áp dụng'})),
+    r.budgets.length ? t(['Ngân sách', 'Hạn mức', 'Đã chi', 'Đang chờ chi', 'Dự kiến', 'Tình trạng'], r.budgets.map(b => [b.name, vnd(b.limit_minor), vnd(b.spent_minor), vnd(b.committed_minor), b.projected_percent + '%', LEVEL[b.level][2]]), [1, 2, 3, 4])
+      : h('p', {class: 'ln', text: 'Chưa có ngân sách.'}),
+    h('p', {class: 'ln'}, h('span', {class: 'lb', text: `IV. Đơn đã chi trong tháng (${r.paid.length} đơn, ${vnd(r.paid.reduce((a, x) => a + Number(x.actual_minor ?? x.amount_minor), 0))})`})),
+    r.paid.length ? t(['Số đơn', 'Ngày chi', 'Người đề nghị', 'Nội dung', 'Số tiền'], r.paid.map(x => [code(x), x.paid_at ? dmy(String(x.paid_at).slice(0, 10)) : '', x.requester_name, x.content, vnd(x.actual_minor ?? x.amount_minor)]), [4])
+      : h('p', {class: 'ln', text: 'Không có đơn nào.'}),
+    h('table', {class: 'sign'}, h('tr', {}, ...[['Người lập', me.name], ['Kế toán trưởng', ''], ['Giám đốc', '']].map(([title, name]) =>
+      h('td', {}, h('div', {class: 'sg-t', text: title}), h('div', {class: 'sg-n'}, '(Ký, ghi rõ họ tên)'), h('div', {class: 'sg-m'}), h('div', {class: 'sg-p', text: name}))))));
+}
+async function renderReport() {
+  reportMonth ||= today().slice(0, 7);
+  const r = await loadReport(reportMonth);
+  const fileName = `bao_cao_chi_phi_${r.ym.replace('-', '_')}`;
+  const month = h('input', {type: 'month', value: r.ym, max: today().slice(0, 7), 'aria-label': 'Chọn tháng', onchange: e => { if (e.target.value) { reportMonth = e.target.value; route(); } }});
+  const sheet = page('Báo cáo chi phí', month,
+    h('button', {class: 'btn-outline', text: 'Xuất Excel', onclick: () => saveXlsx(fileName, reportSheets(r))}),
+    h('button', {class: 'btn-main', text: 'In / Tải PDF, Word', onclick: e => docModal({label: 'Báo cáo chi phí ' + monthLabel(r.ym), paper: reportPaper(r), name: fileName, excel: async () => saveXlsx(fileName, reportSheets(r)), trigger: e.currentTarget})}));
+  const ch = pctChange(r.now, r.before);
+  const warn = r.budgets.filter(b => b.level !== 'ok');
+  sheet.append(
+    h('div', {class: 'tiles'},
+      h('div', {class: 'tile'}, h('span', {text: 'Chi ' + monthLabel(r.ym)}), h('b', {text: vnd(r.now)})),
+      h('div', {class: 'tile'}, h('span', {text: 'Chi ' + monthLabel(prevMonth(r.ym))}), h('b', {text: vnd(r.before)})),
+      h('div', {class: 'tile'}, h('span', {text: 'Thay đổi'}), h('b', {text: ch === null ? '–' : (ch > 0 ? '▲ ' : ch < 0 ? '▼ ' : '') + Math.abs(ch) + '%'})),
+      h('div', {class: 'tile' + (warn.length ? ' warn' : '')}, h('span', {text: 'Ngân sách cần chú ý'}), h('b', {text: warn.length ? `${warn.length} khoản` : 'Không có'}))),
+    h('h2', {class: 'sec', text: 'Chi phí theo phòng'}), deptChart(r),
+    h('h2', {class: 'sec', text: 'Ngân sách (đã chi + đơn đang chờ chi)'}), budgetList(r.budgets),
+    h('div', {class: 'sec-head'}, h('h2', {class: 'sec', text: `Đơn đã chi trong ${monthLabel(r.ym)} (${r.paid.length})`}),
+      r.paid.length ? exportBtn('Xuất Excel đơn đã chi', async () => saveXlsx(`don_da_chi_${r.ym.replace('-', '_')}`, [{name: 'Đơn đã chi', title: 'DANH SÁCH ĐƠN ĐÃ CHI ' + monthLabel(r.ym).toUpperCase(),
+        subtitle: `Xuất lúc ${new Date().toLocaleString('vi-VN')} bởi ${me.name}`, head: REQ_HEAD, rows: r.paid.map(reqRow), money: [7, 8],
+        total: ['Tổng', `${r.paid.length} đơn`, '', '', '', '', '', r.paid.reduce((a, x) => a + Number(x.amount_minor), 0), r.paid.reduce((a, x) => a + Number(x.actual_minor ?? x.amount_minor), 0)]}])) : null),
+    table([['Số đơn'], ['Người đề nghị'], ['Nội dung'], ['Số tiền', 'num'], ['Người chi'], ['Trạng thái', 'act']], r.paid, x => [
+      h('td', {}, h('b', {text: code(x)}), h('div', {class: 'sub', text: x.paid_at ? 'Chi ' + when(x.paid_at) : ''})),
+      h('td', {}, x.requester_name, h('div', {class: 'sub', text: deptName(x.department_id)})),
+      h('td', {title: x.content}, x.content, h('div', {class: 'sub', text: x.kind_label})),
+      h('td', {class: 'num'}, h('b', {text: vnd(x.actual_minor ?? x.amount_minor)}), fxTag(x)),
+      h('td', {text: x.paid_by || ''}),
+      h('td', {class: 'act'}, status(x), ' ', eyeBtn(x)),
+    ], 'Chưa có đơn nào được chi trong tháng này.'));
 }
 
 // ---------- Sếp: duyệt ----------
@@ -983,7 +1296,7 @@ async function renderApprove(history) {
         h('td', {}, h('div', {class: 'person'}, avatar(r.requester_name), h('div', {}, r.requester_name, autoTag(r), h('div', {class: 'sub', text: `${code(r)} · ${deptName(r.department_id)}`})))),
         h('td', {title: r.content}, r.content, h('div', {class: 'sub'}, r.kind_label, Number(r.has_attachment) ? ' · có chứng từ' : ''),
           r.status === 'pending_manager' && me.role === 'director' ? h('div', {class: 'age late', text: 'Trưởng phòng chưa duyệt, giám đốc duyệt thay'}) : null),
-        h('td', {class: 'num'}, h('b', {text: vnd(r.amount_minor)}), h('div', {}, ageTag(r))),
+        h('td', {class: 'num'}, h('b', {text: vnd(r.amount_minor)}), fxTag(r), h('div', {}, ageTag(r))),
         h('td', {}, chain(r)),
         h('td', {class: 'act'}, eyeBtn(r), ' ',
           h('button', {class: 'ib yes', 'aria-label': 'Duyệt', title: 'Duyệt', onclick: e => decide(r, 'approve', e.currentTarget)}, icon('yes')),
@@ -1021,7 +1334,7 @@ async function renderHistory(sheet) {
       table([['Người đề nghị'], ['Nội dung'], ['Số tiền', 'num'], ['Tiến trình'], ['Trạng thái', 'act']], res.items, r => [
         h('td', {}, h('div', {class: 'person'}, avatar(r.requester_name), h('div', {}, r.requester_name, autoTag(r), h('div', {class: 'sub', text: `${code(r)} · ${deptName(r.department_id)} · ${dmy(r.created_on)}`})))),
         h('td', {title: r.content}, r.content, h('div', {class: 'sub'}, r.kind_label)),
-        h('td', {class: 'num'}, h('b', {text: vnd(r.actual_minor ?? r.amount_minor)})),
+        h('td', {class: 'num'}, h('b', {text: vnd(r.actual_minor ?? r.amount_minor)}), fxTag(r)),
         h('td', {}, chain(r)),
         h('td', {class: 'act'}, status(r), ' ', eyeBtn(r)),
       ], 'Không có đơn nào khớp bộ lọc.'),
@@ -1032,7 +1345,11 @@ async function renderHistory(sheet) {
         h('button', {'aria-label': 'Trang sau', text: '›', disabled: pageNo >= pages, onclick: go(pageNo + 1)}),
         h('button', {'aria-label': 'Trang cuối', text: '»', disabled: pageNo >= pages, onclick: go(pages)})) : '');
   };
-  sheet.append(toolbar(() => { pageNo = 1; load(); }, {status: true}), holder);
+  const bar = toolbar(() => { pageNo = 1; load(); }, {status: true});
+  bar.append(h('span', {class: 'grow'}), exportBtn('Xuất Excel', () => exportRequests(
+    Object.fromEntries(Object.entries({q: filters.q.trim(), department_id: filters.dept, status: filters.status}).filter(([, v]) => v)),
+    'tra_cuu_don_' + today().replaceAll('-', '_'), 'DANH SÁCH ĐƠN ĐỀ NGHỊ' + (filters.status ? ' - ' + SHORT[filters.status].toUpperCase() : ''))));
+  sheet.append(bar, holder);
   await load();
 }
 async function decide(r, mode, trigger) {
@@ -1080,7 +1397,7 @@ async function renderPay(paidTab) {
         ...(paidTab ? [] : [pickBox(r, draw)]),
         h('td', {}, h('div', {class: 'person'}, avatar(r.requester_name), h('div', {}, r.requester_name, autoTag(r), h('div', {class: 'sub', text: `${code(r)} · ${deptName(r.department_id)}`})))),
         h('td', {title: r.content}, r.content, h('div', {class: 'sub'}, r.kind_label, Number(r.has_attachment) ? ' · có chứng từ' : '')),
-        h('td', {class: 'num'}, h('b', {text: vnd(r.amount_minor)}), h('div', {}, ageTag(r))),
+        h('td', {class: 'num'}, h('b', {text: vnd(r.amount_minor)}), fxTag(r), h('div', {}, ageTag(r))),
         h('td', {}, whoTag(r) || h('button', {class: 'link', text: 'Nhận xử lý', onclick: e => { e.stopPropagation(); claim(r); }}),
           r.assignee_id === me.id && !paidTab ? h('button', {class: 'link', style: 'font-size:12px;font-weight:500', text: 'Trả lại', onclick: e => { e.stopPropagation(); claim(r, true); }}) : null),
         h('td', {class: 'act'}, eyeBtn(r), ' ', paidTab ? h('button', {class: 'btn-main btn-pill', text: 'Quyết toán', onclick: e => settle(r, e.currentTarget)})
@@ -1088,7 +1405,9 @@ async function renderPay(paidTab) {
       ], filters.q || filters.dept || filters.pick !== 'all' ? 'Không có đơn nào khớp bộ lọc.' : paidTab ? 'Không có khoản nào chờ quyết toán.' : 'Không có đề nghị nào chờ chi.'),
       paidTab ? '' : bulkBar(shown, n => `Chi ${n} đơn`, bulkPay) || '');
   };
-  const bar = toolbar(draw); bar.append(seg);
+  const bar = toolbar(draw); bar.append(seg, h('span', {class: 'grow'}), exportBtn('Xuất Excel', () => exportRequests(
+    Object.fromEntries(Object.entries({status: paidTab ? 'paid' : 'approved', department_id: filters.dept, q: filters.q.trim()}).filter(([, v]) => v)),
+    (paidTab ? 'cho_quyet_toan_' : 'cho_chi_tien_') + today().replaceAll('-', '_'), paidTab ? 'ĐƠN ĐÃ CHI, CHỜ QUYẾT TOÁN' : 'ĐƠN CHỜ CHI TIỀN')));
   sheet.append(bar, holder); draw();
 }
 async function claim(r, release) {
@@ -1128,7 +1447,9 @@ async function renderRecurring() {
   }});
   const add = h('button', {class: 'btn-main', text: '+ Thêm khoản định kỳ', onclick: () => { holder.replaceChildren(subForm(cats, () => holder.replaceChildren())); }});
   sheet.append(h('p', {class: 'muted', style: 'font-size:13px;margin:0 0 12px', text: 'Gần đến hạn, hệ thống tự tạo đơn (nhãn "Tự động") gửi người duyệt theo quy tắc mức tiền do admin đặt. Sau đó kế toán chi như đơn thường.'}),
-    h('div', {class: 'bar'}, add, run), holder);
+    h('div', {class: 'bar'}, add, run, h('span', {class: 'grow'}), exportBtn('Xuất Excel', async () => saveXlsx('chi_phi_dinh_ky_' + today().replaceAll('-', '_'), [{name: 'Chi phí định kỳ', title: 'DANH SÁCH CHI PHÍ ĐỊNH KỲ',
+      subtitle: `Xuất lúc ${new Date().toLocaleString('vi-VN')} bởi ${me.name}`, head: ['Khoản chi', 'Phòng', 'Số tiền', 'Tiền tệ', 'Chu kỳ', 'Kỳ tới', 'Tạo đơn trước (ngày)', 'Đơn gần nhất'], money: [2],
+      rows: subs.filter(x => Number(x.active)).map(x => [x.name, deptName(x.department_id), Number(x.amount_minor), x.currency, PERIOD[x.period] || x.period, dmy(x.next_due), Number(x.remind_days), x.last_request_id ? 'DN-' + x.last_request_id : ''])}]))), holder);
   const active = subs.filter(x => Number(x.active));
   if (!active.length) return sheet.append(h('div', {class: 'empty', text: 'Chưa có khoản chi định kỳ nào.'}));
   sheet.append(h('div', {style: 'overflow-x:auto'}, h('table', {class: 'subs'},

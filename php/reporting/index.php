@@ -66,7 +66,7 @@ serve('reporting', function(PDO $db, string $route, string $method, array $p, ar
         sql($db, 'INSERT INTO report_requests(user_id,start_on,end_on,created_on) VALUES(?,?,?,?)', [$u['id'], $start, $end, date('Y-m-d')]);
         return ['status' => 201, 'data' => ['start' => $start, 'end' => $end]];
     }
-    if ($method !== 'GET' || !in_array($route, ['/reports', '/dashboard', '/compare', '/reports.csv'], true)) return null;
+    if ($method !== 'GET' || !in_array($route, ['/reports', '/dashboard', '/compare'], true)) return null;
     $department = report_scope($u);
     $start = date_value($_GET['start'] ?? null); $end = date_value($_GET['end'] ?? null);
     $result = report_data($u, $department, $start, $end);
@@ -89,23 +89,9 @@ serve('reporting', function(PDO $db, string $route, string $method, array $p, ar
         }
         return $result + ['funds' => $funds, 'fund_total_minor' => $total, 'requests_by_status' => $requests ?: (object)[]];
     }
-    if ($route === '/compare') {
-        $previous = report_data($u, $department, date_value($_GET['previous_start'] ?? null), date_value($_GET['previous_end'] ?? null));
-        $difference = [];
-        foreach (['income_minor', 'expense_minor', 'net_minor'] as $key) $difference[$key] = sum_money($result['totals'][$key], -$previous['totals'][$key]);
-        return ['current' => $result, 'previous' => $previous, 'difference_minor' => $difference];
-    }
-    $stream = fopen('php://temp', 'w+'); fwrite($stream, "\xEF\xBB\xBF");
-    $csv = fn(array $row) => fputcsv($stream, $row, ',', '"', '\\');
-    $csv(['Báo cáo thu chi', $start, $end]);
-    $csv(['Tổng thu', $result['totals']['income']]);
-    $csv(['Tổng chi', $result['totals']['expense']]);
-    $csv(['Chênh lệch', $result['totals']['net']]);
-    $csv([]);
-    $csv(['Khoản mục', 'Loại', 'Số tiền (VND)']);
-    foreach ($result['by_category'] as $row) $csv([$row['name'], $row['kind'] === 'income' ? 'Thu' : 'Chi', display_money($row['amount_minor'], 'VND')]);
-    $csv([]);
-    $csv(['Phòng ban', 'Chi phí (VND)']);
-    foreach ($result['by_department'] as $row) $csv([$row['name'], display_money($row['expense_minor'], 'VND')]);
-    rewind($stream); $content = stream_get_contents($stream); fclose($stream); return ['_csv' => $content];
+    // Còn lại là /compare: so sánh hai kỳ (biểu đồ chi phí theo phòng: tháng này so với tháng trước).
+    $previous = report_data($u, $department, date_value($_GET['previous_start'] ?? null), date_value($_GET['previous_end'] ?? null));
+    $difference = [];
+    foreach (['income_minor', 'expense_minor', 'net_minor'] as $key) $difference[$key] = sum_money($result['totals'][$key], -$previous['totals'][$key]);
+    return ['current' => $result, 'previous' => $previous, 'difference_minor' => $difference];
 });

@@ -40,7 +40,7 @@ CORS_ORIGIN_REGEX = os.getenv("CORS_ORIGIN_REGEX", r"^http://(127\.0\.0\.1|local
 # Vai trò trong công ty: nhân viên, trưởng phòng, kế toán, giám đốc và quản trị hệ thống.
 ROLES = ("employee", "manager", "accountant", "director", "admin")
 Role = Literal["employee", "manager", "accountant", "chief", "director", "admin"]  # chief: kế toán trưởng
-FINANCE_ROLES = ("accountant", "director", "admin")
+FINANCE_ROLES = ("accountant", "chief", "director", "admin")  # chief: kế toán trưởng
 
 _pwd_hasher = PasswordHash.recommended()
 _request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
