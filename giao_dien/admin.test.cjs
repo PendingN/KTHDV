@@ -105,7 +105,7 @@ test('all six source action lists render typed fields, ID helpers and query date
       assert.equal(t.$('fields').querySelectorAll('input,select').length, Object.keys(a.body || {}).length);
       for (const input of t.$('parameters').querySelectorAll('input,select')) {
         if (input.dataset.param === 'id') { input.value = '17'; input.oninput(); assert.ok(t.$('path').value.includes('/17')); }
-        else assert.equal(input.type, 'date');
+        else if (/start|end/.test(input.name)) assert.equal(input.type, 'date');
       }
     }
   }
@@ -118,10 +118,10 @@ test('login, create transaction with decimal string, filter tables, logout clear
   await t.$('login-form').onsubmit(t.event);
   assert.equal(t.run('authenticated'), true); assert.equal(t.$('password').value, '');
   assert.equal(t.storage.get('token'), 'qa-token');
-  t.$('action').value = 2; t.run('selectAction()'); t.$('body-amount').value = '10.50';
+  t.$('action').value = 3; t.run('selectAction()'); t.$('body-amount').value = '10.50';
   await t.$('action-form').onsubmit(t.event);
   const call = t.calls.find(c => c.path === '/transactions');
-  const body = JSON.parse(call.body); assert.equal(body.amount,'10.50'); assert.equal(body.wallet_id,1);
+  const body = JSON.parse(call.body); assert.equal(body.amount,'10.50'); assert.equal(body.fund_id,1); assert.equal(body.department_id,3);
   assert.equal(t.$('result-state').textContent,'Thành công');
   t.$('table-search').value = 'Tiết'; t.run('renderData()');
   assert.equal(t.$('tables').children[0].children[1].textContent, '1 / 2 dòng đã tải');
@@ -135,16 +135,16 @@ test('boolean remains boolean; path ID produces correct PATCH', async () => {
   t.$('id-id').value='12';t.$('id-id').oninput();
   await t.$('action-form').onsubmit(t.event);
   const call=t.calls.find(c=>c.path==='/users/12');
-  assert.equal(call.method,'PATCH');assert.equal(JSON.parse(call.body).active,false);
+  assert.equal(call.method,'PATCH');assert.equal(JSON.parse(call.body).active,true);assert.equal(JSON.parse(call.body).role,'manager');
 });
 test('report query fields drive GET dates and currency summary', async () => {
   const t=setup();configure(t,'reporting');await t.run('openAdmin()');
   t.$('query-start').value='2026-11-01';t.$('query-start').oninput();
-  const reply=t.context.reply;t.context.reply=(u,o)=>u.pathname==='/dashboard'?response({by_currency:{USD:{income:'10.50',expense:'2.00',net:'8.50'}}}):reply(u,o);
+  const reply=t.context.reply;t.context.reply=(u,o)=>u.pathname==='/dashboard'?response({totals:{income:'1050000',expense:'200000',net:'850000'}}):reply(u,o);
   await t.$('action-form').onsubmit(t.event);
   const call=t.calls.find(c=>c.path.startsWith('/dashboard'));
   assert.ok(call.path.includes('start=2026-11-01'));assert.equal(call.body,undefined);
-  assert.equal(t.$('result-view').children[0].children[0].children[1].textContent,'10.50 USD');
+  assert.equal(t.$('result-view').children[0].children[0].children[1].textContent,'1050000 VND');
 });
 test('external paths and missing IDs never send authenticated requests', async () => {
   const t=setup();configure(t,'identity');await t.run('openAdmin()');
@@ -178,7 +178,7 @@ test('current health derives custom service ports without claiming other service
 });
 test('DELETE cancellation and duplicate submit protection', async () => {
   const t=setup();configure(t,'planning');await t.run('openAdmin()');
-  t.$('action').value=4;t.run('selectAction()');t.$('id-id').value='3';t.$('id-id').oninput();
+  t.$('action').value=3;t.run('selectAction()');t.$('id-id').value='3';t.$('id-id').oninput();
   t.context.confirm=()=>false;const before=t.calls.length;await t.$('action-form').onsubmit(t.event);assert.equal(t.calls.length,before);
   t.run('busy=true');await t.$('action-form').onsubmit(t.event);assert.equal(t.calls.length,before);
 });

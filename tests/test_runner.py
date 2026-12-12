@@ -68,20 +68,14 @@ class RunnerTests(unittest.TestCase):
             start.assert_not_called()
             setup.assert_not_called()
 
-    def test_custom_frontend_port_reaches_the_start_command(self):
-        with patch.dict(os.environ, {"FRONTEND_PORT": "3100"}), \
-             patch("run.shutil.which", return_value="node.exe"), \
-             patch("pathlib.Path.is_file", return_value=True):
-            self.assertEqual(run.frontend_command()[-2:], ["--port", "3100"])
-
-    def test_frontend_command_and_missing_dependency(self):
-        with patch("run.shutil.which", return_value="node.exe"), patch("pathlib.Path.is_file", return_value=True):
+    def test_frontend_command_starts_the_employee_portal(self):
+        with patch("run.shutil.which", return_value="node.exe"):
             command = run.frontend_command()
             self.assertEqual(command[0], "node.exe")
-            self.assertIn("next", command[1])
-            self.assertEqual(command[-4:], ["--hostname", "127.0.0.1", "--port", "3000"])
+            self.assertTrue(command[1].endswith("main.js"))
+            self.assertEqual(command[-1], "--portal")
         with patch("run.shutil.which", return_value=None):
-            with self.assertRaisesRegex(SystemExit, "Thiếu frontend"):
+            with self.assertRaisesRegex(SystemExit, "Node.js"):
                 run.frontend_command()
 
     def test_windows_cleanup_targets_only_owned_live_processes(self):

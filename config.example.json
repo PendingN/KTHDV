@@ -3,5 +3,5 @@
   "port": 3306,
   "user": "root",
   "password": "",
-  "prefix": "kthdv_"
+  "prefix": "kthdv_cty_"
 }

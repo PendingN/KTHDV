@@ -56,6 +56,7 @@ class PhpPaginationTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout), self.records)
                 self.assertEqual([int(query["offset"][0]) for _, query in self.requests], list(range(0, size + 1, 500)))
                 for path, query in self.requests:
-                    self.assertEqual(path, "/internal/transactions/7")
+                    self.assertEqual(path, "/internal/transactions")
+                    self.assertEqual(query["department_id"], ["7"])
                     self.assertEqual(query["start"], ["2026-10-01"])
                     self.assertEqual(query["end"], ["2026-10-31"])

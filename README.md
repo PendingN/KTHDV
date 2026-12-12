@@ -1,39 +1,88 @@
-# KTHDV – Quản lý tài chính cá nhân
+# KTHDV – Xin và duyệt kinh phí công ty
 
-Ứng dụng gồm 6 service:
+Nhân viên xin kinh phí, sếp duyệt, kế toán chi tiền. Hệ thống gồm 6 service ở các cổng riêng, gọi nhau qua HTTP:
 
-- Python/FastAPI: Identity `8001`, Ledger `8002`
-- JavaScript/Node.js: Planning `8003`, Recurring `8004`
-- PHP: FX `8005`, Reporting `8006`
-- Next.js trang người dùng: `3000`
-- Node.js admin console: `8090`
+- Python/FastAPI: Identity `8001` (đăng nhập, vai trò, xác thực lại mật khẩu), Ledger `8002` (quỹ và phiếu chi, Outbox, Idempotency-Key)
+- JavaScript/Node.js: Planning `8003` (đơn xin kinh phí, luồng duyệt, nhật ký xác thực, ngân sách phòng), Recurring `8004` (thông báo, chi phí định kỳ)
+- PHP: FX `8005` (tỷ giá), Reporting `8006` (tổng hợp số dư quỹ và chi theo phòng cho kế toán)
+- **Cổng giao diện `3000`**: một cổng cho mọi người, màn hình theo vai trò đăng nhập
+- Trang quản trị `8090`: chỉ admin hệ thống (tài khoản, phòng ban, cấu hình)
+
+## Ai làm gì
+
+| Vai trò | Màn hình ở cổng 3000 |
+| --- | --- |
+| Nhân viên | **Đề nghị của tôi**: gửi đơn 3 ô (Loại, Nội dung, Số tiền) + ảnh hóa đơn/báo giá nếu có, theo dõi tiến trình |
+| Trưởng phòng | **Duyệt đề nghị** của phòng mình (nút ✓ / ✕), xem chứng từ ngay trong hộp duyệt |
+| Giám đốc | **Duyệt đề nghị** theo quy tắc mức tiền hoặc của trưởng phòng; xem tất cả và ảnh xác thực |
+| Kế toán trưởng | **Duyệt đề nghị**: ký các đơn mà quy tắc yêu cầu kế toán trưởng ký |
+| Kế toán | **Chi tiền**: số dư các quỹ, đơn chờ chi (chọn quỹ, chi qua Ledger), đơn chờ quyết toán (nhập số thực tế theo chứng từ) |
+
+```
+Người đề nghị gửi → 1 người duyệt (trưởng phòng hoặc giám đốc, theo mức tiền) → (Kế toán trưởng ký nếu quy tắc yêu cầu) → Kế toán chi tiền → Kế toán quyết toán
+```
+
+Planning gọi Identity (kiểm tra mật khẩu, tìm người duyệt), Ledger (chi tiền với Idempotency-Key `req-{id}-pay`, quyết toán bằng
+điều chỉnh phiếu chi với `req-{id}-settle`) và Recurring (thông báo cho người cần xử lý). Ledger ghi sự kiện vào Outbox để Planning
+tính lại ngân sách phòng; Reporting gọi Ledger và Planning để tổng hợp cho kế toán.
+
+**Đơn tự động (chi phí định kỳ)**: kế toán khai báo khoản chi lặp lại ở tab **Chi tiền → Chi phí định kỳ** (tên, phòng, số tiền,
+chu kỳ, hạn kỳ tới, tạo đơn trước mấy ngày). Khi gần hạn, Recurring gọi Planning `/internal/requests/auto` để tạo đơn với người tạo
+"Hệ thống tự động", nhãn **Tự động**, đi đúng luồng duyệt trên (khóa chống trùng `sub:{id}:{kỳ}`, rồi chuyển sang kỳ sau). Runner
+kiểm tra mỗi 30 giây; kế toán cũng có nút "Tạo đơn đến hạn ngay". Người duyệt bấm nút con mắt (hoặc "Xem kỹ đơn") để xem đầy đủ:
+người tạo, phòng, nội dung, số tiền, vì sao có đơn, các kỳ trước của khoản đó, chứng từ, lịch sử và ảnh xác thực; có thể duyệt
+hoặc từ chối ngay trong màn hình này. Kế toán hủy được đơn tự động (ghi lý do). Khoản ngoại tệ vẫn chỉ nhắc kế toán.
+
+**Xác thực ở mọi bước** (gửi, duyệt, từ chối, hủy, chi tiền, quyết toán): bấm nút thì hộp xác nhận mới hiện, người dùng nhập lại mật
+khẩu (sai 5 lần khóa 2 phút). Planning lưu vào `request_events` tài khoản, thời gian, IP, trình duyệt, thiết bị và ảnh chụp trang
+lúc xác nhận (`request_evidence`, ô mật khẩu không bị chụp). Giám đốc và kế toán bấm "Ảnh xác thực" trong lịch sử đơn để xem.
+Lưu ý: trình duyệt không cho web tự chụp cả màn hình máy, nên ảnh là nội dung trang KTHDV lúc xác nhận.
+
+**Quy tắc duyệt theo mức tiền** (bảng `approval_rules` của Planning, admin sửa ở trang quản trị `8090` → Planning → các
+thao tác "Quy tắc duyệt: xem / thêm mức / sửa mức / xóa mức"). Mỗi mức gồm: từ số tiền, người duyệt (Trưởng phòng hoặc Giám đốc),
+có cần kế toán trưởng ký không. Đơn dùng mức lớn nhất không vượt số tiền đơn. Mặc định: dưới 20 triệu trưởng phòng duyệt; từ 20
+triệu giám đốc duyệt; từ 50 triệu giám đốc duyệt và kế toán trưởng ký. Trưởng phòng tự xin thì lên giám đốc; giám đốc tự xin thì
+không cần người duyệt. Quy tắc áp cho đơn được lưu cùng đơn (`request_policy`), nên đổi quy tắc không ảnh hưởng đơn đã gửi.
+Giấy đề nghị A4 chỉ có các ô ký: người đề nghị, người duyệt, kế toán trưởng (nếu cần), kế toán.
 
 ## Cài đặt
 
-Yêu cầu: Python, Node.js, PHP có PDO MySQL và MySQL/MariaDB.
+Yêu cầu: Python, Node.js 20 trở lên, PHP có PDO MySQL, cURL, BCMath và MySQL/MariaDB.
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 npm.cmd install --prefix javascript
-npx.cmd --yes pnpm@10.32.1 --dir template install --frozen-lockfile
 Copy-Item config.example.json config.local.json
 ```
 
-Sửa `config.local.json` nếu thông tin MySQL khác mặc định.
+Database dùng tiền tố `kthdv_cty_` nên không đụng dữ liệu của bản quản lý tài chính cá nhân cũ (`kthdv_`).
 
 ## Chạy
 
 ```powershell
-.\.venv\Scripts\python.exe run.py --create-admin --email admin@example.com
+.\.venv\Scripts\python.exe run.py --create-admin --email admin@congty.vn
+.\.venv\Scripts\python.exe run.py --seed-demo
 .\.venv\Scripts\python.exe run.py
 ```
 
-Mở `http://127.0.0.1:3000` để đăng ký, đăng nhập và sử dụng dịch vụ. Trang quản trị: `http://127.0.0.1:8090/admin`. Dùng `Ctrl+C` để dừng cả frontend và các service.
+`--seed-demo` tạo tài khoản mẫu (mật khẩu `Demo@1234`), số dư đầu kỳ cho các quỹ, ngân sách công tác quý hiện tại và 2 khoản
+chi định kỳ sắp đến hạn (thuê kho KD 25 triệu, phần mềm KTH 4,5 triệu) để thấy hệ thống tự tạo đơn ngay khi chạy.
+Nếu đã chạy bản trước, xóa các database `kthdv_cty_*` trong phpMyAdmin rồi chạy lại 2 lệnh đầu vì cấu trúc bảng đã đổi.
 
-Bật MySQL trong XAMPP trước khi chạy. Chỉ mở một cửa sổ chạy toàn hệ thống; muốn chạy lại, nhấn `Ctrl+C` ở cửa sổ cũ. Runner kiểm tra các cổng và kết nối MySQL trước khi khởi động để tránh chạy dở dang.
+| Vai trò | Email |
+| --- | --- |
+| Giám đốc | giamdoc@congty.vn |
+| Kế toán | ketoan@congty.vn |
+| Kế toán trưởng | ketoantruong@congty.vn |
+| Trưởng phòng Kinh doanh | truongphong.kd@congty.vn |
+| Nhân viên Kinh doanh | nhanvien.kd@congty.vn |
+| Trưởng phòng Kỹ thuật | truongphong.kth@congty.vn |
+| Nhân viên Kỹ thuật | nhanvien.kth@congty.vn |
 
-Nếu cổng mặc định thuộc ứng dụng khác, đổi cổng trong cùng cửa sổ PowerShell rồi chạy:
+Mở `http://127.0.0.1:3000` và đăng nhập bằng một tài khoản mẫu ở trên. Trang quản trị (chỉ admin): `http://127.0.0.1:8090/admin`. Dùng `Ctrl+C` để dừng.
+
+Bật MySQL trong XAMPP trước khi chạy. Nếu cổng mặc định thuộc ứng dụng khác:
 
 ```powershell
 $env:PORT_BASE = "18001"     # 6 API: 18001–18006
@@ -42,25 +91,7 @@ $env:ADMIN_PORT = "8190"
 .\.venv\Scripts\python.exe run.py
 ```
 
-Khi đó mở `http://127.0.0.1:3100` và trang admin `http://127.0.0.1:8190/admin`.
-
-Chạy riêng frontend khi các API đã chạy:
-
-```powershell
-npm.cmd --prefix template run dev -- --hostname 127.0.0.1 --port 3000
-```
-
-Frontend dùng `PORT_BASE` giống backend (mặc định `8001`). Cần Node.js từ 20.9 trở lên. Quy đổi dùng tỷ giá do admin nhập; góp mục tiêu và đánh dấu khoản định kỳ đã thanh toán chỉ ghi nhận theo dõi, không tự tạo giao dịch ví.
-
-Có thể chạy riêng giao diện admin:
-
-```powershell
-node giao_dien/main.js
-```
-
-Trang HTML bổ sung từ remote vẫn có tại `http://127.0.0.1:8001/app` khi chạy Identity.
-
-Chạy riêng một service:
+Chạy riêng một service (dùng khi demo Outbox: tắt Planning, ghi phiếu chi, gọi `/internal/dispatch`, bật lại Planning):
 
 ```powershell
 .\.venv\Scripts\python.exe run.py --service identity
@@ -68,35 +99,14 @@ Chạy riêng một service:
 
 Không commit `config.local.json` hoặc `data/internal.key`.
 
-## Độ tin cậy & thông báo thời gian thực
-
-- **Outbox + retry có giới hạn (`pending_events`):** Ledger ghi sự kiện chờ trong cùng transaction giao dịch. `POST /internal/dispatch` dùng khóa MySQL `GET_LOCK('ledger_dispatch', 0)` (cùng kết nối với `RELEASE_LOCK`) để tránh nhiều worker chạy chồng, chạy thao tác DB qua `run_in_threadpool` để không chặn event loop, và chỉ lấy tối đa 30 sự kiện thỏa `sent=0 AND attempts<5 AND next_try_at<=NOW()`. Khi lỗi, `attempts` tăng 1 và `next_try_at` lùi theo `30 * 2^attempts` giây nên sự kiện lỗi không chặn các sự kiện sau; sau 5 lần lỗi sự kiện dừng lại và admin có thể thử lại qua `POST /admin/pending-events/{id}/retry`.
-- **Chống trùng 3 lớp:**
-  1. **Ledger (`POST /transactions`):** `Idempotency-Key` + SHA-256 payload + `UNIQUE(user_id, request_key)`; khi hai request trùng khóa đến đồng thời, nhánh bắt `IntegrityError` sẽ `ROLLBACK`, đọc lại giao dịch đã commit và trả đúng bản cũ (hoặc `409` nếu payload khác).
-  2. **Planning (`alerts`):** `UNIQUE(budget_id, threshold)` + `INSERT IGNORE` ngăn cảnh báo lặp cùng ngưỡng ngân sách.
-  3. **Recurring (`notifications`):** `UNIQUE(dedup_key)` + `INSERT IGNORE` bảo đảm mỗi cảnh báo/nhắc hạn chỉ lưu một lần.
-- **Tối ưu & Realtime SSE:** `peer()` phía Python dùng chung một `httpx.AsyncClient` theo lifespan ứng dụng; Ledger cung cấp `GET /internal/expense-totals/{user_id}` tính `SUM` trực tiếp trong SQL cho Planning. Recurring đẩy thông báo mới qua `GET /notifications/stream` (SSE, ping 25s), Next.js proxy truyền thẳng `upstream.body` không áp timeout 15s, giao diện cập nhật badge và danh sách tức thì bằng `EventSource` (`DISPATCH_INTERVAL` mặc định `5` giây).
-
 ## Kiểm thử
 
 ```powershell
-npm.cmd --prefix template run lint
-node template/node_modules/typescript/bin/tsc --noEmit --project template/tsconfig.json
-npm.cmd --prefix template run build
-npm.cmd --prefix template test
 npm.cmd --prefix javascript test
-node javascript/recurring/main.js --self-test
 node --test giao_dien/*.test.cjs
-.\.venv\Scripts\python.exe -m pytest tests/
+php php/fx/index.php --self-test
+.\.venv\Scripts\python.exe -m pytest tests
 ```
 
-Các test tự động dùng Node.js 24; test frontend khởi động bản build trên cổng `3011` và API giả lập `18101–18106`. Các test này không ghi vào MySQL; test PHP cần PHP có cURL.
-
-Kiểm thử trình duyệt (Chrome đã cài, frontend và 6 API đang chạy):
-
-```powershell
-npm.cmd install --prefix tmp/browser-tools --no-save playwright@1.58.2
-node template/tests/browser-smoke.mjs
-```
-
-Kiểm thử trình duyệt tạo tài khoản `qa.frontend.*@example.test` và `qa.isolation.*@example.test` với dữ liệu mẫu riêng; ảnh và kết quả nằm trong `tmp/frontend*`.
+`tests/test_integration.py` khởi động cả 6 service trên cổng `18301–18306` với database tạm `kthdv_e2e_*`, chạy luồng xin, duyệt,
+chi tiền, quyết toán, cảnh báo ngân sách, chi phí định kỳ, báo cáo và kịch bản Planning tạm ngừng (Outbox), rồi xóa database tạm.

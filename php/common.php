@@ -87,12 +87,16 @@ function verify_jwt(string $token, ?string $publicKeyPem = null): array {
     check(is_string($email) && trim($email) !== '', 'Phiên đã hết hạn hoặc token không hợp lệ', 401);
     check(is_string($role) && trim($role) !== '', 'Phiên đã hết hạn hoặc token không hợp lệ', 401);
 
+    $dept = $claims['dept'] ?? null;
+    check($dept === null || is_int($dept), 'Phiên đã hết hạn hoặc token không hợp lệ', 401);
+
     return [
         'id' => (int)$sub,
         'email' => $email,
         'name' => is_string($claims['name'] ?? null) ? $claims['name'] : '',
         'role' => $role,
         'active' => 1,
+        'department_id' => $dept,
         'jti' => is_string($claims['jti'] ?? null) ? $claims['jti'] : '',
         'token' => $token,
     ];
@@ -178,11 +182,16 @@ function peer(string $name, string $method, string $path, ?string $token = null,
     return $result;
 }
 
-function ledger_records(int $user, string $start, string $end): array {
+const FINANCE_ROLES = ['accountant', 'director', 'admin'];
+
+// Đọc phiếu thu/chi từ Ledger; $department = null nghĩa là toàn công ty.
+function ledger_records(?int $department, string $start, string $end): array {
     $result = [];
     do {
-        $query = http_build_query(['start' => $start, 'end' => $end, 'offset' => count($result)]);
-        $page = peer('ledger', 'GET', "/internal/transactions/$user?$query");
+        $params = ['start' => $start, 'end' => $end, 'offset' => count($result)];
+        if ($department !== null) $params['department_id'] = $department;
+        $query = http_build_query($params);
+        $page = peer('ledger', 'GET', "/internal/transactions?$query");
         array_push($result, ...$page);
     } while (count($page) === 500);
     return $result;
@@ -505,7 +514,7 @@ function serve(string $name, callable $handler): void {
         $config = is_file($root . '/config.local.json')
             ? json_decode(ltrim((string)file_get_contents($root . '/config.local.json'), "\xEF\xBB\xBF"), true, 512, JSON_THROW_ON_ERROR)
             : [];
-        $database = setting('DB_PREFIX', $config['prefix'] ?? 'kthdv_') . $name;
+        $database = setting('DB_PREFIX', $config['prefix'] ?? 'kthdv_cty_') . $name;
         check(preg_match('/^[a-zA-Z0-9_]{1,64}$/D', $database), 'Tên database không hợp lệ');
         $dsn = 'mysql:host=' . setting('DB_HOST', $config['host'] ?? '127.0.0.1') . ';port=' . setting('DB_PORT', $config['port'] ?? 3306) . ';charset=utf8mb4';
         $dbUser = (string)setting('DB_USER', $config['user'] ?? 'root');

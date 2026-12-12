@@ -1,128 +1,125 @@
+"""Ledger Service: sổ quỹ công ty.
+
+Mỗi quỹ (tiền mặt, ngân hàng, phúc lợi, dự phòng...) có số dư bằng tổng các bút toán.
+Chỉ kế toán (và admin) được ghi sổ; giám đốc chỉ xem. Phiếu chi gắn với phòng ban để
+Planning tính ngân sách. Outbox (pending_events) và Idempotency-Key được giữ nguyên.
+"""
+
 import hashlib
-import sys
 from datetime import date
 from typing import Annotated, Literal
 
-import pymysql
 from fastapi import Header, Query
-from fastapi.concurrency import run_in_threadpool
 from pydantic import Field
 
-from ..common import Admin, Currency, Internal, Model, Name, PositiveMoney, User, database, execute, many, money, owned, peer, require, rows, service
+from ..common import (
+    Accountant,
+    Finance,
+    Internal,
+    Model,
+    Name,
+    PositiveMoney,
+    User,
+    database,
+    execute,
+    many,
+    money,
+    peer,
+    require,
+    rows,
+    service,
+)
 
 app = service("ledger", """
-CREATE TABLE IF NOT EXISTS wallets (
- id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, name VARCHAR(120) NOT NULL,
- currency CHAR(3) NOT NULL, active INTEGER NOT NULL DEFAULT 1,
- INDEX idx_wallets_user (user_id)
+CREATE TABLE IF NOT EXISTS funds (
+ id INTEGER PRIMARY KEY AUTO_INCREMENT, name VARCHAR(120) NOT NULL UNIQUE,
+ kind VARCHAR(12) NOT NULL DEFAULT 'cash', currency CHAR(3) NOT NULL,
+ description VARCHAR(300) NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1,
+ created_by INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS categories (
- id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, name VARCHAR(120) NOT NULL,
+ id INTEGER PRIMARY KEY AUTO_INCREMENT, code VARCHAR(30) NULL UNIQUE, name VARCHAR(120) NOT NULL,
  kind VARCHAR(12) NOT NULL CHECK(kind IN ('income','expense')), active INTEGER NOT NULL DEFAULT 1,
- INDEX idx_categories_user (user_id)
-);
-CREATE TABLE IF NOT EXISTS category_defaults (
- user_id INTEGER PRIMARY KEY
+ UNIQUE(name, kind)
 );
 CREATE TABLE IF NOT EXISTS transactions (
- id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, wallet_id INTEGER NOT NULL,
- category_id INTEGER, kind VARCHAR(12) NOT NULL,
+ id INTEGER PRIMARY KEY AUTO_INCREMENT, created_by INTEGER NOT NULL, fund_id INTEGER NOT NULL,
+ category_id INTEGER, department_id INTEGER NULL, kind VARCHAR(12) NOT NULL,
  amount_minor BIGINT NOT NULL, currency CHAR(3) NOT NULL, occurred_on DATE NOT NULL,
- note VARCHAR(500) NOT NULL, reversal_of INTEGER UNIQUE,
- request_key VARCHAR(100), request_hash CHAR(64), UNIQUE(user_id,request_key),
- INDEX idx_tx_user_date (user_id, occurred_on),
- FOREIGN KEY(wallet_id) REFERENCES wallets(id), FOREIGN KEY(category_id) REFERENCES categories(id),
+ note VARCHAR(500) NOT NULL, reference VARCHAR(60) NOT NULL DEFAULT '', reversal_of INTEGER UNIQUE,
+ request_key VARCHAR(100) UNIQUE, request_hash CHAR(64),
+ INDEX idx_tx_date (occurred_on), INDEX idx_tx_dept_date (department_id, occurred_on),
+ FOREIGN KEY(fund_id) REFERENCES funds(id), FOREIGN KEY(category_id) REFERENCES categories(id),
  FOREIGN KEY(reversal_of) REFERENCES transactions(id)
 );
 CREATE TABLE IF NOT EXISTS entries (
  id INTEGER PRIMARY KEY AUTO_INCREMENT, transaction_id INTEGER NOT NULL,
- wallet_id INTEGER NOT NULL, delta_minor BIGINT NOT NULL,
- INDEX idx_entries_wallet (wallet_id),
- FOREIGN KEY(transaction_id) REFERENCES transactions(id), FOREIGN KEY(wallet_id) REFERENCES wallets(id)
+ fund_id INTEGER NOT NULL, delta_minor BIGINT NOT NULL,
+ INDEX idx_entries_fund (fund_id),
+ FOREIGN KEY(transaction_id) REFERENCES transactions(id), FOREIGN KEY(fund_id) REFERENCES funds(id)
 );
 CREATE TABLE IF NOT EXISTS pending_events (
- id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
- attempts INTEGER NOT NULL DEFAULT 0,
- next_try_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ id INTEGER PRIMARY KEY AUTO_INCREMENT, department_id INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
  last_error VARCHAR(300) NOT NULL DEFAULT '',
- INDEX idx_pending_sent (sent, next_try_at, id)
+ INDEX idx_pending_sent (sent, id)
 );
 """, {
-    "Ví tiền": "SELECT * FROM wallets ORDER BY id DESC LIMIT 200",
-    "Danh mục": "SELECT * FROM categories ORDER BY id DESC LIMIT 200",
-    "Giao dịch": "SELECT id,user_id,wallet_id,category_id,kind,amount_minor,currency,occurred_on,note,reversal_of FROM transactions ORDER BY id DESC LIMIT 200",
-    "Sự kiện chờ": "SELECT id,user_id,sent,attempts,next_try_at,last_error FROM pending_events ORDER BY id DESC LIMIT 200",
+    "Quỹ": "SELECT * FROM funds ORDER BY id DESC LIMIT 200",
+    "Khoản mục": "SELECT * FROM categories ORDER BY id DESC LIMIT 200",
+    "Phiếu thu/chi": "SELECT id,created_by,fund_id,category_id,department_id,kind,amount_minor,currency,occurred_on,note,reference,reversal_of FROM transactions ORDER BY id DESC LIMIT 200",
+    "Outbox chờ gửi": "SELECT * FROM pending_events ORDER BY id DESC LIMIT 200",
 }, [
-    {"label": "Tạo ví tiền", "method": "POST", "path": "/wallets", "body": {"name": "Tiền mặt", "currency": "VND"}},
-    {"label": "Tạo danh mục", "method": "POST", "path": "/categories", "body": {"name": "Ăn uống", "kind": "expense"}},
-    {"label": "Ghi thu hoặc chi", "method": "POST", "path": "/transactions", "body": {"wallet_id": 1, "category_id": 1, "kind": "expense", "amount": "50000", "occurred_on": "2026-10-05", "note": "Ăn trưa"}},
-    {"label": "Chuyển tiền cùng tiền tệ", "method": "POST", "path": "/transfers", "body": {"from_wallet": 1, "to_wallet": 2, "amount": "100000", "occurred_on": "2026-10-05"}},
-    {"label": "Xem số dư ví", "method": "GET", "path": "/wallets", "body": None},
-    {"label": "Đổi tên hoặc ngừng dùng ví", "method": "PATCH", "path": "/wallets/{id}", "body": {"name": "Ví chính", "active": True}},
-    {"label": "Đổi tên hoặc ngừng dùng danh mục", "method": "PATCH", "path": "/categories/{id}", "body": {"name": "Ăn uống", "active": True}},
-    {"label": "Hủy và hoàn lại giao dịch", "method": "POST", "path": "/transactions/{id}/reverse", "body": None},
-    {"label": "Điều chỉnh giao dịch", "method": "POST", "path": "/transactions/{id}/adjust", "body": {"wallet_id": 1, "category_id": 1, "kind": "expense", "amount": "40000", "occurred_on": "2026-10-05", "note": "Sửa số tiền"}},
-    {"label": "Thử lại sự kiện lỗi", "method": "POST", "path": "/admin/pending-events/{id}/retry", "body": None},
+    {"label": "Tạo quỹ", "method": "POST", "path": "/funds", "body": {"name": "Quỹ phúc lợi", "kind": "welfare", "currency": "VND", "description": "Chi hiếu hỷ, du lịch"}},
+    {"label": "Xem số dư các quỹ", "method": "GET", "path": "/funds", "body": None},
+    {"label": "Tạo khoản mục thu/chi", "method": "POST", "path": "/categories", "body": {"name": "Tiếp khách", "kind": "expense"}},
+    {"label": "Lập phiếu thu hoặc chi", "method": "POST", "path": "/transactions", "body": {"fund_id": 1, "category_id": 5, "department_id": 3, "kind": "expense", "amount": "1500000", "occurred_on": "2026-12-05", "note": "Mua văn phòng phẩm"}},
+    {"label": "Điều chuyển giữa hai quỹ", "method": "POST", "path": "/transfers", "body": {"from_fund": 2, "to_fund": 1, "amount": "20000000", "occurred_on": "2026-12-05", "note": "Rút tiền nhập quỹ tiền mặt"}},
+    {"label": "Đổi tên hoặc ngừng dùng quỹ", "method": "PATCH", "path": "/funds/{id}", "body": {"name": "Quỹ tiền mặt", "active": True}},
+    {"label": "Đổi tên hoặc ngừng dùng khoản mục", "method": "PATCH", "path": "/categories/{id}", "body": {"name": "Tiếp khách", "active": True}},
+    {"label": "Hủy phiếu (bút toán đảo)", "method": "POST", "path": "/transactions/{id}/reverse", "body": None},
+    {"label": "Điều chỉnh phiếu", "method": "POST", "path": "/transactions/{id}/adjust", "body": {"fund_id": 1, "category_id": 5, "department_id": 3, "kind": "expense", "amount": "1200000", "occurred_on": "2026-12-05", "note": "Sửa số tiền"}},
 ])
 
-
-MAX_DISPATCH_ATTEMPTS = 5
-DISPATCH_LOCK_NAME = "ledger_dispatch"
-
-
-def migrate_pending_events():
-    with database("ledger") as db:
-        columns = {
-            row["COLUMN_NAME"]
-            for row in rows(
-                db,
-                "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='pending_events'",
-            )
-        }
-        if "attempts" not in columns:
-            execute(db, "ALTER TABLE pending_events ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
-        if "next_try_at" not in columns:
-            execute(
-                db,
-                "ALTER TABLE pending_events ADD COLUMN next_try_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP",
-            )
-        index_rows = rows(
-            db,
-            "SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='pending_events' "
-            "ORDER BY INDEX_NAME, SEQ_IN_INDEX",
-        )
-        indexes: dict[str, list[str]] = {}
-        for row in index_rows:
-            indexes.setdefault(row["INDEX_NAME"], []).append(row["COLUMN_NAME"])
-        if ["sent", "next_try_at", "id"] not in indexes.values():
-            if "idx_pending_sent" in indexes:
-                execute(db, "ALTER TABLE pending_events DROP INDEX idx_pending_sent")
-            execute(db, "ALTER TABLE pending_events ADD INDEX idx_pending_sent (sent, next_try_at, id)")
-
-
-app.state.on_migrate = migrate_pending_events
-
-
-DEFAULT_EXPENSE_CATEGORIES = (
-    "Ăn uống",
-    "Chi tiêu hàng ngày",
-    "Quần áo",
-    "Mỹ phẩm",
-    "Phí giao lưu",
-    "Y tế",
-    "Giáo dục",
-    "Tiền điện",
-    "Đi lại",
-    "Phí liên lạc",
-    "Tiền nhà",
+FUND_KINDS = ("cash", "bank", "welfare", "reserve", "other")
+DEFAULT_FUNDS = (
+    ("Quỹ tiền mặt", "cash", "Tiền mặt tại két công ty"),
+    ("Tài khoản ngân hàng", "bank", "Tài khoản thanh toán chính"),
+    ("Quỹ phúc lợi", "welfare", "Hiếu hỷ, du lịch, khen thưởng"),
+    ("Quỹ dự phòng", "reserve", "Dự phòng rủi ro tài chính"),
+)
+# (mã, tên, loại). Mã dùng để service khác tìm khoản mục mà không phụ thuộc id.
+DEFAULT_CATEGORIES = (
+    ("REVENUE", "Doanh thu bán hàng", "income"),
+    ("CAPITAL", "Góp vốn chủ sở hữu", "income"),
+    ("OTHER_INCOME", "Thu khác", "income"),
+    ("TRAVEL", "Công tác phí", "expense"),
+    ("PURCHASE", "Mua sắm", "expense"),
+    ("ENTERTAIN", "Tiếp khách", "expense"),
+    ("SALARY", "Lương và phụ cấp", "expense"),
+    ("RENT", "Thuê văn phòng", "expense"),
+    ("UTILITIES", "Điện, nước, internet", "expense"),
+    ("SUPPLIES", "Văn phòng phẩm", "expense"),
+    ("MARKETING", "Marketing", "expense"),
+    ("SOFTWARE", "Phần mềm và thiết bị", "expense"),
+    ("INSURANCE", "Bảo hiểm", "expense"),
+    ("OTHER_EXPENSE", "Chi khác", "expense"),
 )
 
 
-class Wallet(Model):
+def seed_defaults(db, current_id):
+    """Lần đầu dùng hệ thống: tạo sẵn các quỹ và khoản mục cơ bản."""
+    # Mã khoản mục là duy nhất nên chạy lại vẫn an toàn và bổ sung khoản mục mới cho database cũ.
+    many(db, "INSERT IGNORE INTO categories(code,name,kind) VALUES(%s,%s,%s)", DEFAULT_CATEGORIES)
+    if execute(db, "SELECT COUNT(*) AS n FROM funds").fetchone()["n"] == 0:
+        many(db, "INSERT IGNORE INTO funds(name,kind,currency,description,created_by) VALUES(%s,%s,'VND',%s,%s)",
+             [(name, kind, description, current_id) for name, kind, description in DEFAULT_FUNDS])
+
+
+class Fund(Model):
     name: Name
+    kind: Literal["cash", "bank", "welfare", "reserve", "other"] = "other"
     currency: Literal["VND"] = "VND"
+    description: Annotated[str, Field(max_length=300)] = ""
 
 
 class Category(Model):
@@ -136,35 +133,40 @@ class Rename(Model):
 
 
 class Transaction(Model):
-    wallet_id: Annotated[int, Field(gt=0)]
+    fund_id: Annotated[int, Field(gt=0)]
     category_id: Annotated[int, Field(gt=0)]
+    department_id: Annotated[int, Field(gt=0)] | None = None
     kind: Literal["income", "expense"]
+    amount: PositiveMoney
+    occurred_on: date
+    note: Annotated[str, Field(max_length=500)] = ""
+    reference: Annotated[str, Field(max_length=60)] = ""
+
+
+class Transfer(Model):
+    from_fund: Annotated[int, Field(gt=0)]
+    to_fund: Annotated[int, Field(gt=0)]
     amount: PositiveMoney
     occurred_on: date
     note: Annotated[str, Field(max_length=500)] = ""
 
 
-class Transfer(Model):
-    from_wallet: Annotated[int, Field(gt=0)]
-    to_wallet: Annotated[int, Field(gt=0)]
-    amount: PositiveMoney
-    # Chỉ nhập khi hai ví khác tiền tệ: số tiền thực nhận bằng tiền của ví đích.
-    received_amount: PositiveMoney | None = None
-    occurred_on: date
-
-
-class WalletCreatedOut(Model):
+class FundCreatedOut(Model):
     id: int
     name: str
+    kind: str
     currency: str
+    description: str
 
 
-class WalletOut(Model):
+class FundOut(Model):
     id: int
-    user_id: int
     name: str
+    kind: str
     currency: str
+    description: str
     active: int
+    created_by: int
     balance_minor: int
 
 
@@ -176,7 +178,7 @@ class CategoryCreatedOut(Model):
 
 class CategoryOut(Model):
     id: int
-    user_id: int
+    code: str | None
     name: str
     kind: Literal["income", "expense"]
     active: int
@@ -206,19 +208,21 @@ class AdjustOut(Model):
 class TransferOut(Model):
     id: int
     amount_minor: int
-    received_minor: int
-    received_currency: str
+    currency: str
 
 
 class TransactionOut(Model):
     id: int
-    wallet_id: int
+    created_by: int
+    fund_id: int
     category_id: int | None
+    department_id: int | None
     kind: Literal["income", "expense", "transfer"]
     amount_minor: int
     currency: str
     occurred_on: date
     note: str
+    reference: str
     reversal_of: int | None
 
 
@@ -226,304 +230,230 @@ class DispatchOut(Model):
     processed: int
 
 
-class ExpenseTotalOut(Model):
-    category_id: int | None
-    currency: str
-    total_minor: int
+def locked(db, table, record_id, label):
+    # Tên bảng là hằng số do code truyền vào, không lấy từ request.
+    row = execute(db, f"SELECT * FROM {table} WHERE id=%s FOR UPDATE", (record_id,)).fetchone()
+    require(row is not None, f"Không tìm thấy {label}", 404)
+    return dict(row)
 
 
-class PendingEventRetryOut(Model):
-    id: int
-    attempts: int
-    retried: bool
-
-
-@app.post("/wallets", status_code=201, response_model=WalletCreatedOut)
-def create_wallet(payload: Wallet, current: User):
+@app.post("/funds", status_code=201, response_model=FundCreatedOut)
+def create_fund(payload: Fund, current: Accountant):
     with database("ledger") as db:
-        row = execute(db, "INSERT INTO wallets(user_id,name,currency) VALUES(%s,%s,%s)", (
-            current["id"], payload.name, payload.currency))
+        row = execute(db, "INSERT INTO funds(name,kind,currency,description,created_by) VALUES(%s,%s,%s,%s,%s)", (
+            payload.name, payload.kind, payload.currency, payload.description, current["id"]))
         return {"id": row.lastrowid, **payload.model_dump()}
 
 
-@app.get("/wallets", response_model=list[WalletOut])
-def wallets(current: User):
+@app.get("/funds", response_model=list[FundOut])
+def funds(current: User):
+    # Mọi nhân viên được thấy danh sách quỹ (để chọn), nhưng chỉ bộ phận tài chính thấy số dư.
     with database("ledger") as db:
-        return rows(db, "SELECT w.*,COALESCE(SUM(e.delta_minor),0) AS balance_minor "
-                    "FROM wallets w LEFT JOIN entries e ON e.wallet_id=w.id "
-                    "WHERE w.user_id=%s GROUP BY w.id", (current["id"],))
+        seed_defaults(db, current["id"])
+        result = rows(db, "SELECT f.*,COALESCE(SUM(e.delta_minor),0) AS balance_minor "
+                      "FROM funds f LEFT JOIN entries e ON e.fund_id=f.id GROUP BY f.id ORDER BY f.id")
+    if current["role"] not in ("accountant", "director", "admin"):
+        for item in result:
+            item["balance_minor"] = 0
+    return result
 
 
 @app.post("/categories", status_code=201, response_model=CategoryCreatedOut)
-def create_category(payload: Category, current: User):
+def create_category(payload: Category, current: Accountant):
     with database("ledger") as db:
-        row = execute(db, "INSERT INTO categories(user_id,name,kind) VALUES(%s,%s,%s)", (
-            current["id"], payload.name, payload.kind))
+        row = execute(db, "INSERT INTO categories(name,kind) VALUES(%s,%s)", (payload.name, payload.kind))
         return {"id": row.lastrowid, **payload.model_dump()}
 
 
 @app.get("/categories", response_model=list[CategoryOut])
 def categories(current: User):
     with database("ledger") as db:
-        first_visit = execute(db, "INSERT IGNORE INTO category_defaults(user_id) VALUES(%s)", (current["id"],))
-        if first_visit.rowcount:
-            existing = {row["name"].strip().casefold() for row in rows(
-                db, "SELECT name FROM categories WHERE user_id=%s AND kind='expense'", (current["id"],))}
-            missing = [(current["id"], name, "expense") for name in DEFAULT_EXPENSE_CATEGORIES
-                       if name.casefold() not in existing]
-            if missing:
-                many(db, "INSERT INTO categories(user_id,name,kind) VALUES(%s,%s,%s)", missing)
-        return rows(db, "SELECT * FROM categories WHERE user_id=%s ORDER BY id", (current["id"],))
+        seed_defaults(db, current["id"])
+        return rows(db, "SELECT * FROM categories ORDER BY kind DESC, id")
 
 
-def rename(table, record_id, payload, current):
+@app.get("/internal/categories", response_model=list[CategoryOut])
+def internal_categories(access: Internal):
     with database("ledger") as db:
-        owned(db, table, record_id, current["id"])
+        return rows(db, "SELECT * FROM categories ORDER BY id")
+
+
+def rename(table, label, record_id, payload):
+    with database("ledger") as db:
+        locked(db, table, record_id, label)
         execute(db, f"UPDATE {table} SET name=%s,active=%s WHERE id=%s", (
             payload.name, int(payload.active), record_id))
     return {"id": record_id, **payload.model_dump()}
 
 
-@app.patch("/wallets/{record_id}", response_model=RenamedOut)
-def rename_wallet(record_id: int, payload: Rename, current: User):
-    return rename("wallets", record_id, payload, current)
+@app.patch("/funds/{record_id}", response_model=RenamedOut)
+def rename_fund(record_id: int, payload: Rename, current: Accountant):
+    return rename("funds", "quỹ", record_id, payload)
 
 
 @app.patch("/categories/{record_id}", response_model=RenamedOut)
-def rename_category(record_id: int, payload: Rename, current: User):
-    return rename("categories", record_id, payload, current)
+def rename_category(record_id: int, payload: Rename, current: Accountant):
+    return rename("categories", "khoản mục", record_id, payload)
+
+
+def fund_balance(db, fund_id):
+    return int(execute(db, "SELECT COALESCE(SUM(delta_minor),0) AS b FROM entries WHERE fund_id=%s",
+                       (fund_id,)).fetchone()["b"])
 
 
 def insert_transaction(db, current_id, payload, key=None, request_hash=None):
-    wallet = owned(db, "wallets", payload.wallet_id, current_id)
-    category = owned(db, "categories", payload.category_id, current_id)
-    require(wallet["active"] and category["active"], "Ví hoặc danh mục đã ngừng dùng")
-    require(category["kind"] == payload.kind, "Loại danh mục không khớp giao dịch")
-    amount = money(payload.amount, wallet["currency"])
-    cursor = execute(db, "INSERT INTO transactions(user_id,wallet_id,category_id,kind,amount_minor,currency,occurred_on,note,request_key,request_hash) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", (
-        current_id, wallet["id"], category["id"], payload.kind, amount, wallet["currency"],
-        payload.occurred_on.isoformat(), payload.note, key, request_hash))
-    execute(db, "INSERT INTO entries(transaction_id,wallet_id,delta_minor) VALUES(%s,%s,%s)", (
-        cursor.lastrowid, wallet["id"], amount if payload.kind == "income" else -amount))
-    execute(db, "INSERT INTO pending_events(user_id) VALUES(%s)", (current_id,))
-    return {"id": cursor.lastrowid, "amount_minor": amount, "currency": wallet["currency"]}
+    fund = locked(db, "funds", payload.fund_id, "quỹ")
+    category = locked(db, "categories", payload.category_id, "khoản mục")
+    require(fund["active"] and category["active"], "Quỹ hoặc khoản mục đã ngừng dùng")
+    require(category["kind"] == payload.kind, "Loại khoản mục không khớp phiếu thu/chi")
+    require(payload.kind == "income" or payload.department_id is not None, "Phiếu chi phải ghi rõ phòng ban chịu chi phí")
+    amount = money(payload.amount, fund["currency"])
+    if payload.kind == "expense":
+        require(fund_balance(db, fund["id"]) >= amount, f"Số dư {fund['name']} không đủ để chi", 409)
+    cursor = execute(db, "INSERT INTO transactions(created_by,fund_id,category_id,department_id,kind,amount_minor,currency,occurred_on,note,reference,request_key,request_hash) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", (
+        current_id, fund["id"], category["id"], payload.department_id, payload.kind, amount, fund["currency"],
+        payload.occurred_on.isoformat(), payload.note, payload.reference, key, request_hash))
+    execute(db, "INSERT INTO entries(transaction_id,fund_id,delta_minor) VALUES(%s,%s,%s)", (
+        cursor.lastrowid, fund["id"], amount if payload.kind == "income" else -amount))
+    # Outbox: cùng transaction DB với phiếu chi, sau đó dispatcher báo Planning kiểm tra ngân sách phòng ban.
+    if payload.department_id is not None:
+        execute(db, "INSERT INTO pending_events(department_id) VALUES(%s)", (payload.department_id,))
+    return {"id": cursor.lastrowid, "amount_minor": amount, "currency": fund["currency"]}
+
+
+def previous_by_key(db, key, digest):
+    previous = execute(db, "SELECT * FROM transactions WHERE request_key=%s", (key,)).fetchone()
+    if previous:
+        require(previous["request_hash"] == digest, "Khóa chống trùng đã dùng cho dữ liệu khác", 409)
+    return previous
 
 
 @app.post("/transactions", status_code=201, response_model=TransactionCreatedOut)
-def create_transaction(payload: Transaction, current: User,
+def create_transaction(payload: Transaction, current: Accountant,
                        idempotency_key: Annotated[str | None, Header(max_length=100, min_length=1)] = None):
     digest = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
     with database("ledger") as db:
         execute(db, "START TRANSACTION")
         if idempotency_key:
-            previous = execute(db, "SELECT * FROM transactions WHERE user_id=%s AND request_key=%s", (
-                current["id"], idempotency_key)).fetchone()
+            previous = previous_by_key(db, idempotency_key, digest)
             if previous:
-                require(previous["request_hash"] == digest, "Khóa chống trùng đã dùng cho dữ liệu khác", 409)
                 return {"id": previous["id"], "amount_minor": previous["amount_minor"], "currency": previous["currency"]}
-        try:
-            return insert_transaction(db, current["id"], payload, idempotency_key, digest)
-        except pymysql.IntegrityError:
-            if not idempotency_key:
-                raise
-            db.rollback()
-            execute(db, "START TRANSACTION")
-            previous = execute(db, "SELECT * FROM transactions WHERE user_id=%s AND request_key=%s", (
-                current["id"], idempotency_key)).fetchone()
-            if not previous:
-                raise
-            require(previous["request_hash"] == digest, "Khóa chống trùng đã dùng cho dữ liệu khác", 409)
-            return {"id": previous["id"], "amount_minor": previous["amount_minor"], "currency": previous["currency"]}
+        return insert_transaction(db, current["id"], payload, idempotency_key, digest)
 
 
 def reverse_in_db(db, transaction_id, current_id):
-    original = owned(db, "transactions", transaction_id, current_id)
+    original = locked(db, "transactions", transaction_id, "phiếu")
     require(original["kind"] in ("income", "expense") and original["reversal_of"] is None,
-            "Chỉ hủy giao dịch thu/chi gốc")
+            "Chỉ hủy phiếu thu/chi gốc")
     require(not execute(db, "SELECT id FROM transactions WHERE reversal_of=%s", (transaction_id,)).fetchone(),
-            "Giao dịch đã được hủy hoặc điều chỉnh", 409)
-    cursor = execute(db, "INSERT INTO transactions(user_id,wallet_id,category_id,kind,amount_minor,currency,occurred_on,note,reversal_of) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)", (
-        current_id, original["wallet_id"], original["category_id"], original["kind"],
-        -original["amount_minor"], original["currency"], original["occurred_on"], "Đảo giao dịch", transaction_id))
+            "Phiếu đã được hủy hoặc điều chỉnh", 409)
+    cursor = execute(db, "INSERT INTO transactions(created_by,fund_id,category_id,department_id,kind,amount_minor,currency,occurred_on,note,reference,reversal_of) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", (
+        current_id, original["fund_id"], original["category_id"], original["department_id"], original["kind"],
+        -original["amount_minor"], original["currency"], original["occurred_on"], f"Đảo phiếu #{transaction_id}",
+        original["reference"], transaction_id))
     for entry in execute(db, "SELECT * FROM entries WHERE transaction_id=%s", (transaction_id,)).fetchall():
-        execute(db, "INSERT INTO entries(transaction_id,wallet_id,delta_minor) VALUES(%s,%s,%s)", (
-            cursor.lastrowid, entry["wallet_id"], -entry["delta_minor"]))
-    execute(db, "INSERT INTO pending_events(user_id) VALUES(%s)", (current_id,))
+        execute(db, "INSERT INTO entries(transaction_id,fund_id,delta_minor) VALUES(%s,%s,%s)", (
+            cursor.lastrowid, entry["fund_id"], -entry["delta_minor"]))
+    if original["department_id"] is not None:
+        execute(db, "INSERT INTO pending_events(department_id) VALUES(%s)", (original["department_id"],))
     return cursor.lastrowid
 
 
 @app.post("/transactions/{transaction_id}/reverse", response_model=ReverseOut)
-def reverse(transaction_id: int, current: User):
+def reverse(transaction_id: int, current: Accountant):
     with database("ledger") as db:
         execute(db, "START TRANSACTION")
         return {"reversal_id": reverse_in_db(db, transaction_id, current["id"])}
 
 
 @app.post("/transactions/{transaction_id}/adjust", response_model=AdjustOut)
-def adjust(transaction_id: int, payload: Transaction, current: User):
+def adjust(transaction_id: int, payload: Transaction, current: Accountant,
+           idempotency_key: Annotated[str | None, Header(max_length=100, min_length=1)] = None):
+    """Điều chỉnh = bút toán đảo phiếu cũ + phiếu mới. Có Idempotency-Key để gọi lại an toàn (vd. quyết toán công tác)."""
+    digest = hashlib.sha256(f"adjust:{transaction_id}:{payload.model_dump_json()}".encode()).hexdigest()
     with database("ledger") as db:
         execute(db, "START TRANSACTION")
+        if idempotency_key:
+            previous = previous_by_key(db, idempotency_key, digest)
+            if previous:
+                reversal = execute(db, "SELECT id FROM transactions WHERE reversal_of=%s", (transaction_id,)).fetchone()
+                return {"reversal_id": reversal["id"], "replacement": {
+                    "id": previous["id"], "amount_minor": previous["amount_minor"], "currency": previous["currency"]}}
         reversal_id = reverse_in_db(db, transaction_id, current["id"])
-        return {"reversal_id": reversal_id, "replacement": insert_transaction(db, current["id"], payload)}
+        return {"reversal_id": reversal_id,
+                "replacement": insert_transaction(db, current["id"], payload, idempotency_key, digest)}
 
 
 @app.post("/transfers", status_code=201, response_model=TransferOut)
-def transfer(payload: Transfer, current: User):
+def transfer(payload: Transfer, current: Accountant):
     with database("ledger") as db:
         execute(db, "START TRANSACTION")
-        source = owned(db, "wallets", payload.from_wallet, current["id"])
-        target = owned(db, "wallets", payload.to_wallet, current["id"])
-        require(source["id"] != target["id"], "Hai ví phải khác nhau")
-        require(source["active"] and target["active"], "Ví đã ngừng dùng")
-        same_currency = source["currency"] == target["currency"]
-        require(same_currency or payload.received_amount is not None, "Ví khác tiền tệ cần nhập số tiền thực nhận")
-        require(not same_currency or payload.received_amount is None, "Ví cùng tiền tệ không cần số tiền thực nhận")
+        source = locked(db, "funds", payload.from_fund, "quỹ nguồn")
+        target = locked(db, "funds", payload.to_fund, "quỹ đích")
+        require(source["id"] != target["id"], "Hai quỹ phải khác nhau")
+        require(source["active"] and target["active"], "Quỹ đã ngừng dùng")
+        require(source["currency"] == target["currency"], "Hai quỹ phải cùng tiền tệ")
         amount = money(payload.amount, source["currency"])
-        received = amount if same_currency else money(payload.received_amount, target["currency"])
-        note = "Chuyển giữa ví" if same_currency else f"Chuyển {source['currency']} sang {target['currency']}"
-        cursor = execute(db, "INSERT INTO transactions(user_id,wallet_id,kind,amount_minor,currency,occurred_on,note) VALUES(%s,%s,%s,%s,%s,%s,%s)", (
+        require(fund_balance(db, source["id"]) >= amount, f"Số dư {source['name']} không đủ để điều chuyển", 409)
+        note = payload.note or f"Điều chuyển từ {source['name']} sang {target['name']}"
+        cursor = execute(db, "INSERT INTO transactions(created_by,fund_id,kind,amount_minor,currency,occurred_on,note) VALUES(%s,%s,%s,%s,%s,%s,%s)", (
             current["id"], source["id"], "transfer", amount, source["currency"], payload.occurred_on.isoformat(), note))
-        many(db, "INSERT INTO entries(transaction_id,wallet_id,delta_minor) VALUES(%s,%s,%s)", (
-            (cursor.lastrowid, source["id"], -amount), (cursor.lastrowid, target["id"], received)))
-        return {"id": cursor.lastrowid, "amount_minor": amount, "received_minor": received, "received_currency": target["currency"]}
+        many(db, "INSERT INTO entries(transaction_id,fund_id,delta_minor) VALUES(%s,%s,%s)", (
+            (cursor.lastrowid, source["id"], -amount), (cursor.lastrowid, target["id"], amount)))
+        return {"id": cursor.lastrowid, "amount_minor": amount, "currency": source["currency"]}
 
 
-def transaction_list(user_id, start, end, limit, offset):
+def transaction_list(start, end, limit, offset, department_id=None, fund_id=None):
     require(start <= end, "Khoảng thời gian không hợp lệ")
+    sql = ("SELECT id,created_by,fund_id,category_id,department_id,kind,amount_minor,currency,occurred_on,note,reference,reversal_of "
+           "FROM transactions WHERE occurred_on>=%s AND occurred_on<=%s")
+    args = [start.isoformat(), end.isoformat()]
+    if department_id is not None:
+        sql += " AND department_id=%s"
+        args.append(department_id)
+    if fund_id is not None:
+        sql += " AND fund_id=%s"
+        args.append(fund_id)
     with database("ledger") as db:
-        return rows(db, "SELECT id,wallet_id,category_id,kind,amount_minor,currency,occurred_on,note,reversal_of FROM transactions "
-                    "WHERE user_id=%s AND occurred_on>=%s AND occurred_on<=%s ORDER BY occurred_on,id LIMIT %s OFFSET %s", (
-                        user_id, start.isoformat(), end.isoformat(), limit, offset))
+        return rows(db, sql + " ORDER BY occurred_on,id LIMIT %s OFFSET %s", (*args, limit, offset))
 
 
 @app.get("/transactions", response_model=list[TransactionOut])
 def transactions(current: User, start: date = date(2000, 1, 1), end: date = date(2100, 1, 1),
+                 department_id: int | None = None, fund_id: int | None = None,
                  limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
-    return transaction_list(current["id"], start, end, limit, offset)
+    # Trưởng phòng chỉ xem phiếu chi của phòng mình; nhân viên không xem sổ quỹ.
+    if current["role"] == "manager":
+        department_id = current["department_id"]
+        require(department_id is not None, "Tài khoản chưa thuộc phòng ban", 403)
+    else:
+        require(current["role"] in ("accountant", "director", "admin"), "Chỉ bộ phận tài chính xem sổ quỹ", 403)
+    return transaction_list(start, end, limit, offset, department_id, fund_id)
 
 
-@app.get("/internal/transactions/{user_id}", response_model=list[TransactionOut])
-def internal_transactions(user_id: int, access: Internal, start: date = date(2000, 1, 1),
-                          end: date = date(2100, 1, 1), offset: int = Query(0, ge=0)):
-    return transaction_list(user_id, start, end, 500, offset)
-
-
-@app.get("/internal/expense-totals/{user_id}", response_model=list[ExpenseTotalOut])
-def internal_expense_totals(user_id: int, access: Internal, start: date = date(2000, 1, 1),
-                            end: date = date(2100, 1, 1)):
-    require(start <= end, "Khoảng thời gian không hợp lệ")
-    with database("ledger") as db:
-        return [
-            {
-                "category_id": row["category_id"],
-                "currency": row["currency"],
-                "total_minor": int(row["total_minor"]),
-            }
-            for row in rows(
-                db,
-                "SELECT category_id,currency,COALESCE(SUM(amount_minor),0) AS total_minor "
-                "FROM transactions "
-                "WHERE user_id=%s AND kind='expense' AND occurred_on>=%s AND occurred_on<=%s "
-                "GROUP BY category_id,currency",
-                (user_id, start.isoformat(), end.isoformat()),
-            )
-        ]
-
-
-@app.post("/admin/pending-events/{event_id}/retry", response_model=PendingEventRetryOut)
-def retry_pending_event(event_id: int, current: Admin):
-    with database("ledger") as db:
-        row = execute(db, "SELECT id,sent FROM pending_events WHERE id=%s FOR UPDATE", (event_id,)).fetchone()
-        require(row is not None, "Không tìm thấy sự kiện", 404)
-        require(row["sent"] == 0, "Sự kiện đã được gửi", 409)
-        execute(
-            db,
-            "UPDATE pending_events SET attempts=0,next_try_at=NOW(),last_error='' WHERE id=%s",
-            (event_id,),
-        )
-    return {"id": event_id, "attempts": 0, "retried": True}
-
-
-def _acquire_dispatch_lock():
-    ctx = database("ledger")
-    db = ctx.__enter__()
-    try:
-        row = execute(db, "SELECT GET_LOCK(%s, 0) AS locked", (DISPATCH_LOCK_NAME,)).fetchone()
-        if not row or row.get("locked") != 1:
-            ctx.__exit__(None, None, None)
-            return None
-        return ctx, db
-    except BaseException:
-        ctx.__exit__(*sys.exc_info())
-        raise
-
-
-def _release_dispatch_lock(lock_handle):
-    ctx, db = lock_handle
-    try:
-        try:
-            execute(db, "SELECT RELEASE_LOCK(%s)", (DISPATCH_LOCK_NAME,))
-        finally:
-            ctx.__exit__(None, None, None)
-    except pymysql.MySQLError:
-        pass
-
-
-def _load_events():
-    with database("ledger") as db:
-        return rows(
-            db,
-            "SELECT id,user_id FROM pending_events "
-            "WHERE sent=0 AND attempts<%s AND next_try_at<=NOW() "
-            "ORDER BY id LIMIT 30",
-            (MAX_DISPATCH_ATTEMPTS,),
-        )
-
-
-def _mark_sent(ids):
-    if not ids:
-        return
-    with database("ledger") as db:
-        many(
-            db,
-            "UPDATE pending_events SET sent=1,last_error='' WHERE id=%s",
-            [(event_id,) for event_id in ids],
-        )
-
-
-def _mark_failed(ids, err):
-    if not ids:
-        return
-    bounded = str(err)[:300]
-    with database("ledger") as db:
-        many(
-            db,
-            "UPDATE pending_events "
-            "SET attempts=attempts+1,"
-            "next_try_at=DATE_ADD(NOW(), INTERVAL (30 * CAST(POW(2, LEAST(attempts, 10)) AS UNSIGNED)) SECOND),"
-            "last_error=%s "
-            "WHERE id=%s",
-            [(bounded, event_id) for event_id in ids],
-        )
+@app.get("/internal/transactions", response_model=list[TransactionOut])
+def internal_transactions(access: Internal, start: date = date(2000, 1, 1), end: date = date(2100, 1, 1),
+                          department_id: int | None = None, offset: int = Query(0, ge=0)):
+    return transaction_list(start, end, 500, offset, department_id)
 
 
 @app.post("/internal/dispatch", response_model=DispatchOut)
 async def dispatch(access: Internal):
-    lock_handle = await run_in_threadpool(_acquire_dispatch_lock)
-    if lock_handle is None:
-        return {"processed": 0}
-    try:
-        events = await run_in_threadpool(_load_events)
-        events_by_user = {}
-        for event in events:
-            events_by_user.setdefault(event["user_id"], []).append(event["id"])
+    """Đọc Outbox và báo Planning đánh giá lại ngân sách của từng phòng ban có phát sinh chi."""
+    with database("ledger") as db:
+        events = rows(db, "SELECT id,department_id FROM pending_events WHERE sent=0 ORDER BY id LIMIT 30")
+    events_by_department = {}
+    for event in events:
+        events_by_department.setdefault(event["department_id"], []).append(event["id"])
 
-        for user_id, event_ids in events_by_user.items():
-            try:
-                await peer("planning", "POST", f"/internal/evaluate/{user_id}")
-                await run_in_threadpool(_mark_sent, event_ids)
-            except Exception as error:
-                await run_in_threadpool(_mark_failed, event_ids, str(error)[:300])
-        return {"processed": len(events)}
-    finally:
-        await run_in_threadpool(_release_dispatch_lock, lock_handle)
+    for department_id, event_ids in events_by_department.items():
+        try:
+            await peer("planning", "POST", f"/internal/evaluate/{department_id}")
+            with database("ledger") as db:
+                many(db, "UPDATE pending_events SET sent=1,last_error='' WHERE id=%s",
+                     [(event_id,) for event_id in event_ids])
+        except Exception as error:
+            with database("ledger") as db:
+                many(db, "UPDATE pending_events SET last_error=%s WHERE id=%s",
+                     [(str(error)[:300], event_id) for event_id in event_ids])
+    return {"processed": len(events)}

@@ -13,6 +13,7 @@ from ..common import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
     JWT_ALGORITHM,
     Admin,
+    Internal,
     MessageOut,
     Model,
     Name,
@@ -27,6 +28,8 @@ from ..common import (
     password_hash,
     password_valid,
     require,
+    Role,
+    rows,
     service,
 )
 
@@ -34,11 +37,18 @@ from ..common import (
 email_validator.TEST_ENVIRONMENT = True
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS departments (
+ id INTEGER PRIMARY KEY AUTO_INCREMENT, code VARCHAR(20) NOT NULL UNIQUE, name VARCHAR(120) NOT NULL,
+ active INTEGER NOT NULL DEFAULT 1
+);
 CREATE TABLE IF NOT EXISTS users (
  id INTEGER PRIMARY KEY AUTO_INCREMENT, email VARCHAR(254) NOT NULL UNIQUE, name VARCHAR(120) NOT NULL,
- password VARCHAR(200) NOT NULL, role VARCHAR(10) NOT NULL DEFAULT 'user', active INTEGER NOT NULL DEFAULT 1,
+ password VARCHAR(200) NOT NULL, role VARCHAR(12) NOT NULL DEFAULT 'employee', active INTEGER NOT NULL DEFAULT 1,
+ department_id INTEGER NULL,
  failures INTEGER NOT NULL DEFAULT 0,
- locked_until DOUBLE NOT NULL DEFAULT 0
+ locked_until DOUBLE NOT NULL DEFAULT 0,
+ INDEX idx_users_role_dept (role, department_id),
+ FOREIGN KEY(department_id) REFERENCES departments(id)
 );
 CREATE TABLE IF NOT EXISTS sessions (
  token_hash CHAR(64) PRIMARY KEY, user_id INTEGER NOT NULL, expires_at DOUBLE NOT NULL,
@@ -46,20 +56,49 @@ CREATE TABLE IF NOT EXISTS sessions (
  FOREIGN KEY(user_id) REFERENCES users(id)
 );
 """
+DEFAULT_DEPARTMENTS = (
+    ("BGD", "Ban giám đốc"),
+    ("KT", "Phòng Kế toán"),
+    ("KD", "Phòng Kinh doanh"),
+    ("KTH", "Phòng Kỹ thuật"),
+    ("HCNS", "Phòng Hành chính - Nhân sự"),
+)
+
 app = service("identity", SCHEMA, {
-    "Người dùng": "SELECT id,email,name,role,active FROM users ORDER BY id DESC LIMIT 200"
+    "Nhân viên": "SELECT u.id,u.email,u.name,u.role,u.active,u.department_id,d.name AS department "
+                 "FROM users u LEFT JOIN departments d ON d.id=u.department_id ORDER BY u.id DESC LIMIT 200",
+    "Phòng ban": "SELECT * FROM departments ORDER BY id",
 }, [
-    {"label": "Tạo người dùng", "method": "POST", "path": "/users", "body": {
-        "email": "ban@example.com", "name": "Thành viên", "password": ""}},
-    {"label": "Khóa hoặc mở tài khoản", "method": "PATCH", "path": "/users/{id}", "body": {"active": False}},
+    {"label": "Tạo tài khoản nhân viên", "method": "POST", "path": "/users", "body": {
+        "email": "nhanvien@congty.vn", "name": "Nguyễn Văn A", "password": "", "department_id": 3}},
+    {"label": "Phân quyền, chuyển phòng hoặc khóa tài khoản", "method": "PATCH", "path": "/users/{id}", "body": {
+        "role": "manager", "department_id": 3, "active": True}},
+    {"label": "Danh sách nhân viên", "method": "GET", "path": "/users", "body": None},
+    {"label": "Tạo phòng ban", "method": "POST", "path": "/departments", "body": {"code": "MKT", "name": "Phòng Marketing"}},
+    {"label": "Sửa hoặc ngừng phòng ban", "method": "PATCH", "path": "/departments/{id}", "body": {"name": "Phòng Marketing", "active": True}},
+    {"label": "Danh sách phòng ban", "method": "GET", "path": "/departments", "body": None},
 ])
-app.state.on_startup = ensure_jwt_keys
+
+
+def _startup():
+    ensure_jwt_keys()
+
+
+app.state.on_startup = _startup
+
+
+def seed_departments():
+    with database("identity") as db:
+        if execute(db, "SELECT COUNT(*) AS n FROM departments").fetchone()["n"] == 0:
+            for code, name in DEFAULT_DEPARTMENTS:
+                execute(db, "INSERT IGNORE INTO departments(code,name) VALUES(%s,%s)", (code, name))
 
 
 class Register(Model):
     email: EmailStr
     name: Name
     password: Annotated[str, Field(min_length=8, max_length=128)]
+    department_id: Annotated[int, Field(gt=0)] | None = None
 
 
 class Login(Model):
@@ -67,19 +106,59 @@ class Login(Model):
     password: Annotated[str, Field(min_length=1, max_length=128)]
 
 
-class UserStatus(Model):
-    active: bool
+class UserUpdate(Model):
+    active: bool | None = None
+    role: Role | None = None
+    department_id: Annotated[int, Field(gt=0)] | None = None
+
+
+class Department(Model):
+    code: Annotated[str, Field(min_length=1, max_length=20, pattern=r"^[A-Za-z0-9_-]+$")]
+    name: Name
+
+
+class DepartmentUpdate(Model):
+    name: Name
+    active: bool = True
+
+
+class DepartmentOut(Model):
+    id: int
+    code: str
+    name: str
+    active: int
 
 
 class UserCreatedOut(Model):
     id: int
     email: str
     role: str
+    department_id: int | None = None
 
 
 class UserStatusOut(Model):
     id: int
     active: bool
+    role: str
+    department_id: int | None
+
+
+class EmployeeOut(Model):
+    id: int
+    email: str
+    name: str
+    role: str
+    active: int
+    department_id: int | None
+    department: str | None = None
+
+
+class ContactOut(Model):
+    id: int
+    name: str
+    email: str
+    role: str
+    department_id: int | None
 
 
 class PublicKeyOut(Model):
@@ -112,6 +191,7 @@ def _issue_login_token(email: str, password: str) -> dict:
             "email": account["email"],
             "name": account["name"],
             "role": account["role"],
+            "dept": account["department_id"],
             "jti": jti,
             "iat": iat,
             "exp": expires,
@@ -124,13 +204,73 @@ def _issue_login_token(email: str, password: str) -> dict:
         return {"access_token": token, "token_type": "bearer", "expires_at": float(expires)}
 
 
+def _department_exists(db, department_id):
+    if department_id is None:
+        return
+    found = execute(db, "SELECT id,active FROM departments WHERE id=%s", (department_id,)).fetchone()
+    require(found is not None and found["active"], "Phòng ban không tồn tại hoặc đã ngừng hoạt động")
+
+
 @app.post("/users", status_code=201, response_model=UserCreatedOut)
 def register(payload: Register):
+    """Nhân viên tự đăng ký; tài khoản mới luôn có vai trò nhân viên, admin phân quyền sau."""
     email = str(payload.email).lower()
+    seed_departments()
     with database("identity") as db:
-        cursor = execute(db, "INSERT INTO users(email,name,password) VALUES(%s,%s,%s)", (
-            email, payload.name, password_hash(payload.password)))
-        return {"id": cursor.lastrowid, "email": email, "role": "user"}
+        _department_exists(db, payload.department_id)
+        cursor = execute(db, "INSERT INTO users(email,name,password,department_id) VALUES(%s,%s,%s,%s)", (
+            email, payload.name, password_hash(payload.password), payload.department_id))
+        return {"id": cursor.lastrowid, "email": email, "role": "employee", "department_id": payload.department_id}
+
+
+@app.get("/departments", response_model=list[DepartmentOut])
+def departments():
+    """Danh sách phòng ban công khai để chọn khi đăng ký."""
+    seed_departments()
+    with database("identity") as db:
+        return rows(db, "SELECT * FROM departments ORDER BY id")
+
+
+@app.post("/departments", status_code=201, response_model=DepartmentOut)
+def create_department(payload: Department, current: Admin):
+    with database("identity") as db:
+        cursor = execute(db, "INSERT INTO departments(code,name) VALUES(%s,%s)", (payload.code.upper(), payload.name))
+        return {"id": cursor.lastrowid, "code": payload.code.upper(), "name": payload.name, "active": 1}
+
+
+@app.patch("/departments/{department_id}", response_model=DepartmentOut)
+def update_department(department_id: int, payload: DepartmentUpdate, current: Admin):
+    with database("identity") as db:
+        found = execute(db, "SELECT * FROM departments WHERE id=%s", (department_id,)).fetchone()
+        require(found is not None, "Không tìm thấy phòng ban", 404)
+        execute(db, "UPDATE departments SET name=%s,active=%s WHERE id=%s", (payload.name, int(payload.active), department_id))
+        return {**found, "name": payload.name, "active": int(payload.active)}
+
+
+@app.get("/users", response_model=list[EmployeeOut])
+def list_users(current: User):
+    """Admin, giám đốc, kế toán xem toàn công ty; trưởng phòng xem phòng mình."""
+    require(current["role"] in ("admin", "director", "accountant", "manager"), "Không có quyền xem danh sách nhân viên", 403)
+    sql = ("SELECT u.id,u.email,u.name,u.role,u.active,u.department_id,d.name AS department "
+           "FROM users u LEFT JOIN departments d ON d.id=u.department_id")
+    with database("identity") as db:
+        if current["role"] == "manager":
+            return rows(db, sql + " WHERE u.department_id=%s ORDER BY u.name", (current["department_id"],))
+        return rows(db, sql + " ORDER BY u.name")
+
+
+@app.get("/internal/users", response_model=list[ContactOut])
+def internal_users(access: Internal, role: str | None = None, department_id: int | None = None):
+    """Các service khác dùng để tìm người cần nhận thông báo (trưởng phòng, kế toán, giám đốc)."""
+    sql, args = "SELECT id,name,email,role,department_id FROM users WHERE active=1", []
+    if role:
+        sql += " AND role=%s"
+        args.append(role)
+    if department_id is not None:
+        sql += " AND department_id=%s"
+        args.append(department_id)
+    with database("identity") as db:
+        return rows(db, sql + " ORDER BY id", tuple(args))
 
 
 @app.post("/auth/login", response_model=TokenOut)
@@ -150,7 +290,7 @@ def public_key():
 
 @app.get("/auth/me", response_model=UserOut)
 def me(current: User):
-    return {key: value for key, value in current.items() if key in ("id", "email", "name", "role", "active")}
+    return {key: value for key, value in current.items() if key in ("id", "email", "name", "role", "active", "department_id")}
 
 
 @app.post("/auth/logout", response_model=MessageOut)
@@ -161,13 +301,49 @@ def logout(current: User):
     return {"message": "Đã đăng xuất"}
 
 
-@app.patch("/users/{user_id}", response_model=UserStatusOut)
-def set_status(user_id: int, payload: UserStatus, current: Admin):
+class VerifyPassword(Model):
+    user_id: Annotated[int, Field(gt=0)]
+    password: Annotated[str, Field(min_length=1, max_length=128)]
+
+
+@app.post("/internal/verify-password", response_model=MessageOut)
+def verify_password(payload: VerifyPassword, access: Internal):
+    """Xác thực lại mật khẩu khi ký duyệt/gửi đề nghị. Sai 5 lần khóa 2 phút như khi đăng nhập."""
+    now = time.time()
     with database("identity") as db:
-        account = execute(db, "SELECT id,role FROM users WHERE id=%s", (user_id,)).fetchone()
+        execute(db, "START TRANSACTION")
+        account = execute(db, "SELECT * FROM users WHERE id=%s FOR UPDATE", (payload.user_id,)).fetchone()
+        require(account is not None and account["active"], "Tài khoản không hoạt động", 403)
+        if account["locked_until"] > now:
+            raise HTTPException(429, "Nhập sai mật khẩu nhiều lần, thử lại sau 2 phút")
+        if not password_valid(payload.password, account["password"]):
+            failures = account["failures"] + 1
+            execute(db, "UPDATE users SET failures=%s,locked_until=%s WHERE id=%s", (
+                failures, now + 120 if failures >= 5 else 0, account["id"]))
+            db.commit()
+            raise HTTPException(401, "Mật khẩu xác thực không đúng")
+        execute(db, "UPDATE users SET failures=0 WHERE id=%s", (account["id"],))
+    return {"message": "Đã xác thực"}
+
+
+@app.patch("/users/{user_id}", response_model=UserStatusOut)
+def update_user(user_id: int, payload: UserUpdate, current: Admin):
+    """Admin khóa/mở, đổi vai trò hoặc chuyển phòng ban. Thay đổi buộc người đó đăng nhập lại."""
+    with database("identity") as db:
+        account = execute(db, "SELECT id,role,active,department_id FROM users WHERE id=%s", (user_id,)).fetchone()
         require(account is not None, "Không tìm thấy tài khoản", 404)
-        require(account["role"] != "admin", "Không khóa tài khoản admin", 403)
-        execute(db, "UPDATE users SET active=%s WHERE id=%s", (int(payload.active), user_id))
-        if not payload.active:
+        require(account["role"] != "admin" or user_id == current["id"] and payload.active is not False,
+                "Không sửa tài khoản admin khác", 403)
+        require(not (user_id == current["id"] and payload.role not in (None, "admin")), "Không tự hạ quyền admin", 403)
+        fields = payload.model_dump(exclude_unset=True)
+        role = fields.get("role", account["role"])
+        department_id = fields.get("department_id", account["department_id"])
+        active = fields.get("active", bool(account["active"]))
+        _department_exists(db, department_id if "department_id" in fields else None)
+        require(role not in ("employee", "manager") or department_id is not None,
+                "Nhân viên và trưởng phòng phải thuộc một phòng ban")
+        execute(db, "UPDATE users SET role=%s,department_id=%s,active=%s WHERE id=%s", (
+            role, department_id, int(active), user_id))
+        if fields:
             execute(db, "DELETE FROM sessions WHERE user_id=%s", (user_id,))
-    return {"id": user_id, "active": payload.active}
+    return {"id": user_id, "active": active, "role": role, "department_id": department_id}
