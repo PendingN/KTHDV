@@ -69,6 +69,7 @@ DEMO_PASSWORD = "Demo@1234"
 DEMO_USERS = (
     ("giamdoc@congty.vn", "Trần Minh Đức", "director", "BGD"),
     ("ketoan@congty.vn", "Lê Thu Hà", "accountant", "KT"),
+    ("ketoan2@congty.vn", "Đặng Thu Trang", "accountant", "KT"),
     ("ketoantruong@congty.vn", "Hoàng Minh Tâm", "chief", "KT"),
     ("truongphong.kd@congty.vn", "Phạm Quốc Huy", "manager", "KD"),
     ("nhanvien.kd@congty.vn", "Nguyễn Thị Lan", "employee", "KD"),
@@ -279,7 +280,7 @@ def main():
         with httpx.Client(timeout=15, trust_env=False) as client:
             while all(process.poll() is None for process in processes):
                 if not args.service and time.monotonic() >= next_check:
-                    for name, path in (("ledger", "/internal/dispatch"), ("recurring", "/internal/reminders/check")):
+                    for name, path in (("ledger", "/internal/dispatch"), ("recurring", "/internal/reminders/check"), ("planning", "/internal/requests/remind")):
                         if name not in names:
                             continue
                         port = PORT_BASE + NAMES.index(name)
