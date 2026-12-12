@@ -7,7 +7,7 @@ RUN docker-php-ext-install pdo_mysql bcmath \
 WORKDIR /app
 
 COPY php ./php
-COPY giao_dien/admin.html giao_dien/user.html ./giao_dien/
+COPY giao_dien/admin.html ./giao_dien/
 COPY config.example.json ./config.example.json
 COPY php/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 

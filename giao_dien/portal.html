@@ -67,7 +67,6 @@ main{padding:28px 32px 60px;max-width:1240px}
 .msg{padding:9px 12px;border-radius:8px;margin-bottom:12px;font-size:13px}
 .msg.err{background:var(--bad-soft);color:var(--bad)}
 .msg.ok{background:var(--ok-soft);color:var(--ok)}
-.msg.warn{background:var(--warn-soft);color:var(--warn)}
 
 table{width:100%;border-collapse:collapse}
 th{font-size:12.5px;color:var(--muted);font-weight:600;text-align:left;padding:12px 10px;border-bottom:1px solid var(--line)}
@@ -123,16 +122,12 @@ td.act button+button{margin-left:8px}
 
 .form{padding:18px;margin-bottom:16px;background:#faf9ff;border-color:#e2dcf8}
 .grid{display:grid;gap:12px}
-.g4{grid-template-columns:2fr 1fr 1fr 1.2fr}
 .g3{grid-template-columns:repeat(3,1fr)}
 .money{text-align:right;font-variant-numeric:tabular-nums}
 .e{font-size:12px;color:var(--bad);margin-top:2px}
 .foot{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:14px;padding-top:14px;border-top:1px solid var(--line);flex-wrap:wrap}
 .foot-btns{display:flex;gap:8px;align-items:center}
-.total{font-size:17px;font-weight:700}
 .calc{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;font-size:12.5px;color:var(--muted);margin-top:2px}
-.chk{display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);margin:0}
-.chk input{width:auto}
 td.chev,th.chev{width:18px;padding-left:0;color:#a3a7b8;font-size:18px;text-align:center}
 td.chev span{display:inline-block;transition:transform .15s}
 tr.open td.chev span{transform:rotate(90deg)}
@@ -224,15 +219,9 @@ body.locked{overflow:hidden}
 .paper .log{margin-top:26px;border-top:1px solid #999;padding-top:8px;font-size:10.5pt}.paper .log .hist{color:#333;font-size:10.5pt}.paper .log .hist b{color:#000}
 @media print{body>*:not(.doc-bg){display:none!important}.doc-bg{position:static;background:none;padding:0;display:block}.doc-bar,.log button{display:none!important}.paper{box-shadow:none;padding:0;min-height:0}@page{size:A4;margin:18mm 20mm}}
 .modal.viewer{max-width:820px}
-/* Đơn tự động và màn hình xem kỹ */
+/* Đơn tự động */
 .pill.auto{background:#ede7ff;color:#5b3fd1;margin-left:6px;font-size:11.5px;padding:1px 8px}
 .ib.eye{background:#e7e3fb;color:#3d2a8a}.ib.eye:hover{background:#d9d2f7}
-.modal.detail{max-width:640px}
-.d-why{background:#f4f0ff;border-left:3px solid var(--accent);border-radius:8px;padding:10px 12px;font-size:13px;margin-bottom:12px}
-.d-why b{display:block;margin-bottom:2px}
-.d-sec{font-size:12px;font-weight:600;color:var(--muted);margin:14px 0 6px}
-.d-prev{list-style:none;margin:0;padding:0;font-size:13px}
-.d-prev li{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:1px dashed var(--line)}
 .subs td,.subs th{font-size:13px}
 .bar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px}
 .viewer img{display:block;max-width:100%;max-height:70vh;margin:auto;border-radius:8px}
@@ -248,7 +237,7 @@ body.locked{overflow:hidden}
   .side-foot button{font-size:12px;padding:4px 10px}
   body.in #main{margin-left:0;padding:14px 10px 80px}
   .sheet{padding:16px 12px;border-radius:12px}
-  .g4,.g3,.g2{grid-template-columns:1fr}
+  .g3,.g2{grid-template-columns:1fr}
   .seg{display:grid;grid-template-columns:1fr 1fr;border-radius:14px;width:100%}
   .hide-m{display:none}td,th{padding:10px 6px}.sub{max-width:150px}
   .modal-bg{align-items:flex-end;padding:0}.modal{max-width:none;border-radius:14px 14px 0 0}

@@ -441,7 +441,7 @@ export async function start(name, handler) {
       typeof rawReqId === 'string' && rawReqId.trim()
         ? rawReqId.trim()
         : randomBytes(8).toString('hex');
-    // Trang người dùng (/app) chạy ở cổng khác với API nên cần CORS cho localhost.
+    // Cổng giao diện (3000) và trang quản trị chạy ở cổng khác với API nên cần CORS cho localhost.
     const origin = request.headers.origin || '';
     const cors = corsRegex.test(origin)
       ? {
@@ -469,12 +469,6 @@ export async function start(name, handler) {
         if (method === 'GET' && ['/', '/admin'].includes(route))
           return send(
             fs.readFileSync(path.join(root, 'giao_dien', 'admin.html'), 'utf8'),
-            200,
-            'text/html; charset=utf-8',
-          );
-        if (method === 'GET' && route === '/app')
-          return send(
-            fs.readFileSync(path.join(root, 'giao_dien', 'user.html'), 'utf8'),
             200,
             'text/html; charset=utf-8',
           );

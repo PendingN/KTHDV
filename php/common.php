@@ -549,14 +549,6 @@ function serve(string $name, callable $handler): void {
             readfile($root . '/giao_dien/admin.html');
             return;
         }
-        if ($method === 'GET' && $route === '/app') {
-            if (!headers_sent()) {
-                header('X-Request-ID: ' . request_id());
-                header('Content-Type: text/html; charset=utf-8');
-            }
-            readfile($root . '/giao_dien/user.html');
-            return;
-        }
         if ($method === 'GET' && $route === '/docs') {
             if (!headers_sent()) {
                 cors_headers();

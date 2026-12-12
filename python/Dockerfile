@@ -13,7 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY python ./python
 COPY scripts ./scripts
-COPY giao_dien/admin.html giao_dien/user.html ./giao_dien/
+COPY giao_dien/admin.html ./giao_dien/
 COPY config.example.json ./config.example.json
 
 EXPOSE 8001 8002
