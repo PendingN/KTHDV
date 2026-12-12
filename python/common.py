@@ -37,10 +37,13 @@ PositiveMoney = Annotated[Decimal, Field(gt=0, le=Decimal("1000000000000"))]
 JWT_ALGORITHM = "RS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "480"))
 CORS_ORIGIN_REGEX = os.getenv("CORS_ORIGIN_REGEX", r"^http://(127\.0\.0\.1|localhost)(:\d+)?$")
+# Vai trò trong công ty: nhân viên, trưởng phòng, kế toán, giám đốc và quản trị hệ thống.
+ROLES = ("employee", "manager", "accountant", "director", "admin")
+Role = Literal["employee", "manager", "accountant", "chief", "director", "admin"]  # chief: kế toán trưởng
+FINANCE_ROLES = ("accountant", "director", "admin")
 
 _pwd_hasher = PasswordHash.recommended()
 _request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
-_http_client: httpx.AsyncClient | None = None
 
 
 class Model(BaseModel):
@@ -70,6 +73,7 @@ class UserOut(Model):
     name: str
     role: str
     active: int
+    department_id: int | None = None
 
 
 class MessageOut(Model):
@@ -204,7 +208,7 @@ def settings():
         "port": int(os.getenv("DB_PORT", config.get("port", 3306))),
         "user": os.getenv("DB_USER", config.get("user", "root")),
         "password": os.getenv("DB_PASSWORD", config.get("password", "")),
-        "prefix": os.getenv("DB_PREFIX", config.get("prefix", "kthdv_")),
+        "prefix": os.getenv("DB_PREFIX", config.get("prefix", "kthdv_cty_")),
     }
 
 
@@ -317,11 +321,8 @@ async def peer(name: str, method: str, path: str, *, token=None, user_id=None, *
         headers["X-Request-ID"] = request_id
     url = os.getenv(f"{name.upper()}_URL", f"http://127.0.0.1:{PORT_BASE + NAMES.index(name)}").rstrip("/")
     try:
-        if _http_client is not None and not _http_client.is_closed:
-            response = await _http_client.request(method, url + path, headers=headers, **kwargs)
-        else:
-            async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-                response = await client.request(method, url + path, headers=headers, **kwargs)
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+            response = await client.request(method, url + path, headers=headers, **kwargs)
     except httpx.HTTPError as exc:
         raise HTTPException(503, f"Service {name} không kết nối được") from exc
     if response.is_error:
@@ -362,6 +363,9 @@ def user(
         user_id = int(raw_sub)
         email = claims["email"]
         role = claims["role"]
+        department_id = claims.get("dept")
+        if department_id is not None and (isinstance(department_id, bool) or not isinstance(department_id, int)):
+            raise ValueError("Invalid department claim")
         if not isinstance(email, str) or not email or not isinstance(role, str) or not role:
             raise ValueError("Missing identity claims")
     except (JWTError, ValueError, TypeError, KeyError) as exc:
@@ -382,7 +386,7 @@ def user(
         with database("identity") as connection:
             found = execute(
                 connection,
-                "SELECT u.id,u.email,u.name,u.role,u.active "
+                "SELECT u.id,u.email,u.name,u.role,u.active,u.department_id "
                 "FROM sessions s JOIN users u ON u.id=s.user_id "
                 "WHERE s.token_hash=%s AND s.expires_at>%s AND u.active=1",
                 (hashlib.sha256(jti.encode()).hexdigest(), time.time()),
@@ -404,6 +408,7 @@ def user(
         "name": str(claims.get("name") or ""),
         "role": role,
         "active": 1,
+        "department_id": department_id,
         "token": token,
         "jti": str(claims.get("jti") or ""),
     }
@@ -420,28 +425,27 @@ def admin(current: User):
 Admin = Annotated[dict, Depends(admin)]
 
 
+def roles(*allowed: str):
+    """Tạo dependency chỉ cho phép một số vai trò gọi API."""
+    def check(current: User):
+        require(current["role"] in allowed, "Vai trò của bạn không được phép thực hiện thao tác này", 403)
+        return current
+    return Depends(check)
+
+
+Finance = Annotated[dict, roles(*FINANCE_ROLES)]
+Accountant = Annotated[dict, roles("accountant", "admin")]
+
+
 def service(name: str, schema: str, tables: dict[str, str], actions: list[dict]):
     @asynccontextmanager
     async def lifespan(app):
-        global _http_client
         if app.state.schema:
             on_startup = getattr(app.state, "on_startup", None)
             if on_startup is not None:
                 on_startup()
             initialize(name, app.state.schema)
-            on_migrate = getattr(app.state, "on_migrate", None)
-            if on_migrate is not None:
-                on_migrate()
-        client = httpx.AsyncClient(timeout=10, trust_env=False)
-        app.state.http_client = client
-        previous_client = _http_client
-        _http_client = client
-        try:
-            yield
-        finally:
-            if _http_client is client:
-                _http_client = previous_client
-            await client.aclose()
+        yield
 
     app = FastAPI(title=f"{name.title()} Service", version="0.1.0", lifespan=lifespan)
     app.state.name = name
@@ -499,15 +503,22 @@ def service(name: str, schema: str, tables: dict[str, str], actions: list[dict])
     def user_page():
         return (ROOT / "giao_dien" / "user.html").read_text(encoding="utf-8")
 
+    def console_user(current: User):
+        # Trang quản trị chỉ dành cho admin hệ thống; kế toán làm việc ở cổng giao diện (3000).
+        require(current["role"] == "admin", "Cần quyền admin", 403)
+        return current
+
+    Console = Annotated[dict, Depends(console_user)]
+
     @app.get("/admin/actions", response_model=AdminActionsOut)
-    def admin_actions(current: Admin):
+    def admin_actions(current: Console):
         return {"service": name, "actions": actions, "services": [
             {"name": item, "url": f"http://127.0.0.1:{PORT_BASE + index}/admin"}
             for index, item in enumerate(NAMES)
         ]}
 
     @app.get("/admin/data", response_model=dict[str, list[dict[str, Any]]])
-    def admin_data(current: Admin):
+    def admin_data(current: Console):
         with database(name) as connection:
             return {label: rows(connection, query) for label, query in tables.items()}
 
@@ -518,7 +529,7 @@ def service(name: str, schema: str, tables: dict[str, str], actions: list[dict])
 
         @app.get("/auth/me", response_model=UserOut)
         def whoami(current: User):
-            return {k: v for k, v in current.items() if k in ("id", "email", "name", "role", "active")}
+            return {k: v for k, v in current.items() if k in ("id", "email", "name", "role", "active", "department_id")}
 
         @app.post("/auth/logout", response_model=MessageOut)
         async def logout_proxy(current: User):

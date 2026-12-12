@@ -267,7 +267,7 @@ serve('fx', function (PDO $db, string $route, string $method, array $p, array $u
         return sql($db, 'SELECT * FROM rates ORDER BY effective_on DESC,id DESC LIMIT 200')->fetchAll();
     }
     if ($route === '/rates' && $method === 'POST') {
-        check($u['role'] === 'admin', 'Cần quyền admin', 403);
+        check(in_array($u['role'], ['admin', 'accountant'], true), 'Cần quyền admin hoặc kế toán', 403);
         return with_idempotency($db, 'rates_upsert', $p, function () use ($db, $p): array {
             fields($p, ['base', 'quote', 'rate', 'effective_on', 'source'], ['base', 'quote', 'rate', 'effective_on']);
             $base = currency_value($p['base']);
@@ -294,7 +294,7 @@ serve('fx', function (PDO $db, string $route, string $method, array $p, array $u
         });
     }
     if ($route === '/rates/sync' && $method === 'POST') {
-        check($u['role'] === 'admin', 'Cần quyền admin', 403);
+        check(in_array($u['role'], ['admin', 'accountant'], true), 'Cần quyền admin hoặc kế toán', 403);
         fields($p, ['source'], []);
         return with_idempotency($db, 'rates_sync', $p, fn(): array => sync_rates_from_provider($db, $p));
     }

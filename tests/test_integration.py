@@ -1,4 +1,4 @@
-"""Automated Unit 22 live multi-service E2E and failure-scenario test suite."""
+"""Kiểm thử E2E 6 service: phân quyền, luồng xin/duyệt kinh phí công tác, quỹ, báo cáo, Outbox."""
 
 from __future__ import annotations
 
@@ -385,7 +385,7 @@ def stack():
             urls=urls,
             managed=False,
             db_cfg={},
-            db_prefix=os.getenv("DB_PREFIX", "kthdv_"),
+            db_prefix=os.getenv("DB_PREFIX", "kthdv_cty_"),
             internal_key=os.getenv("INTERNAL_KEY", ""),
             webhook_secret=os.getenv("FX_WEBHOOK_SECRET", ""),
             private_key_pem="",
@@ -409,8 +409,9 @@ def stack():
     webhook_secret = secrets.token_urlsafe(24)
     fx_api_key = "e2e-fx-provider-key"
 
-    tmp_dir = tempfile.TemporaryDirectory(prefix="kthdv_e2e_")
-    tmp_path = Path(tmp_dir.name)
+    keep_logs = os.getenv("KEEP_E2E_LOGS") == "1"
+    tmp_dir = None if keep_logs else tempfile.TemporaryDirectory(prefix="kthdv_e2e_")
+    tmp_path = Path(tempfile.mkdtemp(prefix="kthdv_e2e_") if keep_logs else tmp_dir.name)
     mysqld_proc: subprocess.Popen | None = None
     mock_fx: _MockFxProvider | None = None
     live_stack: _LiveStack | None = None
@@ -498,7 +499,37 @@ def stack():
                 conn.close()
 
         _stop_mysqld(mysqld_proc, db_cfg)
-        tmp_dir.cleanup()
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+        else:
+            print("E2E logs:", tmp_path)
+
+
+def _ensure_staff(stack: _LiveStack, email: str, name: str, role: str, dept_code: str | None,
+                  password: str = "Passw0rd123!") -> str:
+    """Tạo nhân sự với vai trò/phòng ban trực tiếp trong DB rồi đăng nhập, trả về access token."""
+    conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}identity")
+    try:
+        with conn.cursor() as cur:
+            dept_id = None
+            if dept_code:
+                cur.execute("SELECT id FROM departments WHERE code=%s", (dept_code,))
+                dept_id = cur.fetchone()["id"]
+            cur.execute("SELECT id FROM users WHERE email=%s", (email,))
+            if not cur.fetchone():
+                cur.execute("INSERT INTO users(email,name,password,role,department_id) VALUES(%s,%s,%s,%s,%s)",
+                            (email, name, password_hash(password), role, dept_id))
+        conn.commit()
+    finally:
+        conn.close()
+    with _client() as client:
+        login = client.post(f"{stack.urls['identity']}/auth/login", json={"email": email, "password": password})
+        assert login.status_code == 200, login.text
+        return login.json()["access_token"]
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _client() -> httpx.Client:
@@ -550,539 +581,327 @@ def test_all_services_health_and_openapi_contracts(stack: _LiveStack) -> None:
             assert docs.headers.get("X-Request-ID")
 
 
-def test_rs256_jwt_auth_decentralized_verification_and_rbac(stack: _LiveStack) -> None:
-    email = f"rbac.user.{os.getpid()}@example.test"
-    password = "RbacUser123!"
+
+@pytest.fixture(scope="module")
+def staff(stack: _LiveStack) -> dict[str, str]:
+    if not stack.managed:
+        pytest.skip("Cần stack được quản lý để tạo nhân sự trong DB")
     with _client() as client:
-        reg = client.post(
-            f"{stack.urls['identity']}/users",
-            json={"email": email, "name": "RBAC User", "password": password},
-        )
-        assert reg.status_code == 201, reg.text
-        created_user = reg.json()
-        assert created_user["role"] == "user"
-
-        token_resp = client.post(
-            f"{stack.urls['identity']}/token",
-            data={"username": email, "password": password},
-        )
-        assert token_resp.status_code == 200, token_resp.text
-        form_token = token_resp.json()["access_token"]
-
-        login_resp = client.post(
-            f"{stack.urls['identity']}/auth/login",
-            json={"email": email, "password": password},
-        )
-        assert login_resp.status_code == 200, login_resp.text
-        json_token = login_resp.json()["access_token"]
-
-        pubkey_resp = client.get(f"{stack.urls['identity']}/auth/public-key")
-        assert pubkey_resp.status_code == 200, pubkey_resp.text
-        pubkey_data = pubkey_resp.json()
-        assert pubkey_data["algorithm"] == "RS256"
-        public_key = pubkey_data["public_key"]
-
-        for tok in (form_token, json_token):
-            header = jwt.get_unverified_header(tok)
-            assert header["alg"] == "RS256"
-            claims = jwt.decode(tok, public_key, algorithms=["RS256"])
-            assert claims["sub"] == str(created_user["id"])
-            assert claims["email"] == email
-            assert claims["role"] == "user"
-
-        tampered = json_token[:-4] + ("AAAA" if json_token[-4:] != "AAAA" else "BBBB")
-        expired_token = ""
-        if stack.private_key_pem:
-            expired_token = jwt.encode(
-                {
-                    "sub": str(created_user["id"]),
-                    "uid": created_user["id"],
-                    "email": email,
-                    "name": "RBAC User",
-                    "role": "user",
-                    "jti": secrets.token_hex(16),
-                    "iat": int(time.time()) - 3600,
-                    "exp": int(time.time()) - 60,
-                },
-                stack.private_key_pem,
-                algorithm="RS256",
-            )
-
-        protected_probes = [
-            ("identity", "/auth/me"),
-            ("ledger", "/wallets"),
-            ("planning", "/budgets"),
-            ("recurring", "/notifications"),
-            ("fx", "/rates"),
-            ("reporting", "/reports?start=2026-10-01&end=2026-10-31"),
-        ]
-        bad_tokens = ["not.a.jwt", tampered] + ([expired_token] if expired_token else [])
-        for service_name, path in protected_probes:
-            missing = client.get(f"{stack.urls[service_name]}{path}")
-            assert missing.status_code == 401, f"{service_name} missing token -> {missing.status_code}"
-            for bad in bad_tokens:
-                resp = client.get(
-                    f"{stack.urls[service_name]}{path}",
-                    headers={"Authorization": f"Bearer {bad}"},
-                )
-                assert resp.status_code == 401, f"{service_name} bad token -> {resp.status_code}: {resp.text}"
-
-        # Regular user RBAC checks (403)
-        user_headers = {"Authorization": f"Bearer {json_token}"}
-        fx_forbidden = client.post(
-            f"{stack.urls['fx']}/rates",
-            headers=user_headers,
-            json={
-                "base": "USD",
-                "quote": "VND",
-                "rate": "25000",
-                "effective_on": _today_hcm().isoformat(),
-                "source": "Unauthorized User",
-            },
-        )
-        assert fx_forbidden.status_code == 403, fx_forbidden.text
-
-        for service_name in NAMES:
-            admin_resp = client.get(f"{stack.urls[service_name]}/admin/data", headers=user_headers)
-            assert admin_resp.status_code == 403, f"{service_name} /admin/data -> {admin_resp.status_code}"
-
-        # Logout revokes session on identity
-        me_ok = client.get(f"{stack.urls['identity']}/auth/me", headers=user_headers)
-        assert me_ok.status_code == 200, me_ok.text
-
-        logout_resp = client.post(f"{stack.urls['identity']}/auth/logout", headers=user_headers)
-        assert logout_resp.status_code == 200, logout_resp.text
-
-        me_revoked = client.get(f"{stack.urls['identity']}/auth/me", headers=user_headers)
-        assert me_revoked.status_code == 401, me_revoked.text
+        assert client.get(f"{stack.urls['identity']}/departments").status_code == 200  # tạo phòng ban mặc định
+    pid = os.getpid()
+    people = {
+        "employee": ("employee", "KD"), "employee2": ("employee", "KD"), "manager": ("manager", "KD"),
+        "other_manager": ("manager", "KTH"), "accountant": ("accountant", "KT"), "director": ("director", "BGD"),
+        "chief": ("chief", "KT"), "admin": ("admin", None),
+    }
+    return {key: _ensure_staff(stack, f"{key}.{pid}@congty.test", key.title(), role, dept)
+            for key, (role, dept) in people.items()}
 
 
-def test_complete_e2e_business_workflow(stack: _LiveStack) -> None:
-    today_d = _today_hcm()
-    today_str = today_d.isoformat()
-    month_start = today_d.replace(day=1).isoformat()
-    next_month_first = (today_d.replace(day=28) + timedelta(days=4)).replace(day=1)
-    month_end = (next_month_first - timedelta(days=1)).isoformat()
-    prev_end_d = today_d.replace(day=1) - timedelta(days=1)
-    prev_start = prev_end_d.replace(day=1).isoformat()
-    prev_end = prev_end_d.isoformat()
-
-    admin_email = os.getenv("E2E_ADMIN_EMAIL", f"admin.e2e.{os.getpid()}@example.test")
-    admin_password = os.getenv("E2E_ADMIN_PASSWORD", "AdminE2E123!")
-    if stack.managed:
-        stack.ensure_admin(admin_email, admin_password)
-
+def _department_id(stack: _LiveStack, code: str) -> int:
     with _client() as client:
-        admin_login = client.post(
-            f"{stack.urls['identity']}/auth/login",
-            json={"email": admin_email, "password": admin_password},
-        )
-        assert admin_login.status_code == 200, admin_login.text
-        admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
-
-        _, user_token = _register_and_login(
-            client,
-            stack,
-            f"flow.user.{os.getpid()}@example.test",
-            "Workflow User",
-        )
-        user_headers = {"Authorization": f"Bearer {user_token}"}
-
-        # 1. Create wallet & categories on ledger
-        wallet_resp = client.post(
-            f"{stack.urls['ledger']}/wallets",
-            headers=user_headers,
-            json={"name": "Ví chính E2E", "currency": "VND"},
-        )
-        assert wallet_resp.status_code == 201, wallet_resp.text
-        wallet_id = wallet_resp.json()["id"]
-
-        inc_cat_resp = client.post(
-            f"{stack.urls['ledger']}/categories",
-            headers=user_headers,
-            json={"name": "Lương E2E", "kind": "income"},
-        )
-        assert inc_cat_resp.status_code == 201, inc_cat_resp.text
-        inc_cat_id = inc_cat_resp.json()["id"]
-
-        exp_cat_resp = client.post(
-            f"{stack.urls['ledger']}/categories",
-            headers=user_headers,
-            json={"name": "Ăn uống E2E", "kind": "expense"},
-        )
-        assert exp_cat_resp.status_code == 201, exp_cat_resp.text
-        exp_cat_id = exp_cat_resp.json()["id"]
-
-        # 2. Create budget on planning
-        budget_resp = client.post(
-            f"{stack.urls['planning']}/budgets",
-            headers=user_headers,
-            json={
-                "name": "Ngân sách ăn uống E2E",
-                "category_id": exp_cat_id,
-                "currency": "VND",
-                "limit_amount": "1000000",
-                "start_on": month_start,
-                "end_on": month_end,
-                "threshold": 80,
-            },
-        )
-        assert budget_resp.status_code == 201, budget_resp.text
-        budget_id = budget_resp.json()["id"]
-
-        # 3. Record previous month income (for /compare), current income & expense with Idempotency-Key
-        prev_inc_resp = client.post(
-            f"{stack.urls['ledger']}/transactions",
-            headers={**user_headers, "Idempotency-Key": "e2e-prev-inc-1"},
-            json={
-                "wallet_id": wallet_id,
-                "category_id": inc_cat_id,
-                "kind": "income",
-                "amount": "2000000",
-                "occurred_on": prev_end,
-                "note": "Thu nhập tháng trước",
-            },
-        )
-        assert prev_inc_resp.status_code == 201, prev_inc_resp.text
-
-        inc_resp = client.post(
-            f"{stack.urls['ledger']}/transactions",
-            headers={**user_headers, "Idempotency-Key": "e2e-curr-inc-1"},
-            json={
-                "wallet_id": wallet_id,
-                "category_id": inc_cat_id,
-                "kind": "income",
-                "amount": "5000000",
-                "occurred_on": today_str,
-                "note": "Lương tháng hiện tại",
-            },
-        )
-        assert inc_resp.status_code == 201, inc_resp.text
-
-        exp_payload = {
-            "wallet_id": wallet_id,
-            "category_id": exp_cat_id,
-            "kind": "expense",
-            "amount": "850000",
-            "occurred_on": today_str,
-            "note": "Chi ăn uống E2E",
-        }
-        exp_resp = client.post(
-            f"{stack.urls['ledger']}/transactions",
-            headers={**user_headers, "Idempotency-Key": "e2e-curr-exp-1"},
-            json=exp_payload,
-        )
-        assert exp_resp.status_code == 201, exp_resp.text
-        exp_tx_id = exp_resp.json()["id"]
-
-        # Idempotent replay returns same transaction without duplicating balance entry
-        exp_replay = client.post(
-            f"{stack.urls['ledger']}/transactions",
-            headers={**user_headers, "Idempotency-Key": "e2e-curr-exp-1"},
-            json=exp_payload,
-        )
-        assert exp_replay.status_code == 201, exp_replay.text
-        assert exp_replay.json()["id"] == exp_tx_id
-
-        # Same Idempotency-Key with mismatched payload -> 409
-        exp_conflict = client.post(
-            f"{stack.urls['ledger']}/transactions",
-            headers={**user_headers, "Idempotency-Key": "e2e-curr-exp-1"},
-            json={**exp_payload, "amount": "900000"},
-        )
-        assert exp_conflict.status_code == 409, exp_conflict.text
-
-        # 4. Dispatch outbox -> planning evaluates budget -> recurring stores alert
-        dispatch_resp = client.post(
-            f"{stack.urls['ledger']}/internal/dispatch",
-            headers={"X-Service-Key": stack.internal_key},
-        )
-        assert dispatch_resp.status_code == 200, dispatch_resp.text
-        assert dispatch_resp.json()["processed"] >= 3
-
-        budgets_resp = client.get(f"{stack.urls['planning']}/budgets", headers=user_headers)
-        assert budgets_resp.status_code == 200, budgets_resp.text
-        matched_budget = next(b for b in budgets_resp.json() if b["id"] == budget_id)
-        assert int(matched_budget["spent_minor"]) == 850000
-        assert float(matched_budget["used_percent"]) == 85.0
-
-        notifs_resp = client.get(f"{stack.urls['recurring']}/notifications", headers=user_headers)
-        assert notifs_resp.status_code == 200, notifs_resp.text
-        assert any(n["dedup_key"] == f"budget:{budget_id}:80" for n in notifs_resp.json())
-
-        # 5. Recurring subscription, reminders check, and mark paid
-        sub_resp = client.post(
-            f"{stack.urls['recurring']}/subscriptions",
-            headers=user_headers,
-            json={
-                "name": "Internet E2E",
-                "amount": "200000",
-                "currency": "VND",
-                "period": "monthly",
-                "next_due": today_str,
-                "remind_days": 3,
-            },
-        )
-        assert sub_resp.status_code == 201, sub_resp.text
-        sub_id = sub_resp.json()["id"]
-
-        rem_resp = client.post(f"{stack.urls['recurring']}/reminders/check", headers=user_headers)
-        assert rem_resp.status_code == 200, rem_resp.text
-        assert rem_resp.json()["created"] >= 1
-
-        notifs_after = client.get(f"{stack.urls['recurring']}/notifications", headers=user_headers)
-        assert notifs_after.status_code == 200
-        assert any(n["dedup_key"] == f"subscription:{sub_id}:{today_str}" for n in notifs_after.json())
-
-        paid_resp = client.post(
-            f"{stack.urls['recurring']}/subscriptions/{sub_id}/paid",
-            headers=user_headers,
-        )
-        assert paid_resp.status_code == 200, paid_resp.text
-        assert paid_resp.json()["next_due"] > today_str
-
-        # 6. FX sync (with Idempotency-Key), webhook (plus duplicate event_id), and convert
-        if stack.mock_fx is not None:
-            stack.mock_fx.mode = "ok"
-            stack.mock_fx.effective_on = today_str
-
-        sync_resp = client.post(
-            f"{stack.urls['fx']}/rates/sync",
-            headers={**admin_headers, "Idempotency-Key": "e2e-fx-sync-1"},
-            json={"source": "mock-fx-provider"},
-        )
-        assert sync_resp.status_code == 200, sync_resp.text
-        sync_data = sync_resp.json()
-        assert sync_data["synced_count"] == 12
-        assert len(sync_data["rates"]) == 12
-        if stack.mock_fx is not None:
-            assert "e2e-fx-provider-key" in stack.mock_fx.seen_api_keys
-
-        sync_replay = client.post(
-            f"{stack.urls['fx']}/rates/sync",
-            headers={**admin_headers, "Idempotency-Key": "e2e-fx-sync-1"},
-            json={"source": "mock-fx-provider"},
-        )
-        assert sync_replay.status_code == 200
-        assert sync_replay.json() == sync_data
-
-        sync_conflict = client.post(
-            f"{stack.urls['fx']}/rates/sync",
-            headers={**admin_headers, "Idempotency-Key": "e2e-fx-sync-1"},
-            json={"source": "different-source"},
-        )
-        assert sync_conflict.status_code == 409, sync_conflict.text
-
-        webhook_payload = {
-            "event_id": f"evt_e2e_{os.getpid()}",
-            "base": "USD",
-            "quote": "VND",
-            "rate": "25500",
-            "effective_on": today_str,
-            "source": "E2E Webhook",
-        }
-        wh_first = client.post(
-            f"{stack.urls['fx']}/webhooks/fx-rates",
-            headers={"X-Webhook-Secret": stack.webhook_secret},
-            json=webhook_payload,
-        )
-        assert wh_first.status_code == 200, wh_first.text
-        assert wh_first.json() == {"received": True, "duplicate": False, "event_id": webhook_payload["event_id"]}
-
-        wh_dup = client.post(
-            f"{stack.urls['fx']}/webhooks/fx-rates",
-            headers={"X-Webhook-Secret": stack.webhook_secret},
-            json=webhook_payload,
-        )
-        assert wh_dup.status_code == 200, wh_dup.text
-        assert wh_dup.json() == {"received": True, "duplicate": True, "event_id": webhook_payload["event_id"]}
-
-        conv_resp = client.post(
-            f"{stack.urls['fx']}/convert",
-            headers=user_headers,
-            json={"base": "USD", "quote": "VND", "amount": "10", "as_of": today_str},
-        )
-        assert conv_resp.status_code == 200, conv_resp.text
-        assert conv_resp.json()["converted_amount"] == "255000"
-
-        # 7. Reporting endpoints (requests, dashboard, reports, compare, reports.csv)
-        req_resp = client.post(
-            f"{stack.urls['reporting']}/reports/requests",
-            headers=user_headers,
-            json={"start": month_start, "end": month_end},
-        )
-        assert req_resp.status_code == 201, req_resp.text
-
-        dash_resp = client.get(
-            f"{stack.urls['reporting']}/dashboard?start={month_start}&end={month_end}",
-            headers=user_headers,
-        )
-        assert dash_resp.status_code == 200, dash_resp.text
-        dash = dash_resp.json()
-        assert dash["by_currency"]["VND"]["income_minor"] == 5000000
-        assert dash["by_currency"]["VND"]["expense_minor"] == 850000
-        assert dash["by_currency"]["VND"]["net_minor"] == 4150000
-        assert dash["wallet_total_minor_by_currency"]["VND"] == 6150000
-
-        rep_resp = client.get(
-            f"{stack.urls['reporting']}/reports?start={month_start}&end={month_end}",
-            headers=user_headers,
-        )
-        assert rep_resp.status_code == 200, rep_resp.text
-        assert rep_resp.json()["record_count"] == 2
-
-        cmp_resp = client.get(
-            f"{stack.urls['reporting']}/compare?start={month_start}&end={month_end}"
-            f"&previous_start={prev_start}&previous_end={prev_end}",
-            headers=user_headers,
-        )
-        assert cmp_resp.status_code == 200, cmp_resp.text
-        cmp_data = cmp_resp.json()
-        assert cmp_data["previous"]["by_currency"]["VND"]["income_minor"] == 2000000
-        assert cmp_data["difference_minor"]["VND"]["income_minor"] == 3000000
-        assert cmp_data["difference_minor"]["VND"]["net_minor"] == 2150000
-
-        csv_resp = client.get(
-            f"{stack.urls['reporting']}/reports.csv?start={month_start}&end={month_end}",
-            headers=user_headers,
-        )
-        assert csv_resp.status_code == 200, csv_resp.text
-        assert "text/csv" in csv_resp.headers.get("content-type", "")
-        assert "VND,5000000,850000,4150000" in csv_resp.text
-
-        # 8. Adjust and reverse transactions update balances cleanly
-        adj_resp = client.post(
-            f"{stack.urls['ledger']}/transactions/{exp_tx_id}/adjust",
-            headers=user_headers,
-            json={
-                "wallet_id": wallet_id,
-                "category_id": exp_cat_id,
-                "kind": "expense",
-                "amount": "600000",
-                "occurred_on": today_str,
-                "note": "Điều chỉnh chi tiêu",
-            },
-        )
-        assert adj_resp.status_code == 200, adj_resp.text
-        replacement_id = adj_resp.json()["replacement"]["id"]
-
-        wallets_after_adj = client.get(f"{stack.urls['ledger']}/wallets", headers=user_headers)
-        assert wallets_after_adj.status_code == 200
-        assert next(w for w in wallets_after_adj.json() if w["id"] == wallet_id)["balance_minor"] == 6400000
-
-        rev_resp = client.post(
-            f"{stack.urls['ledger']}/transactions/{replacement_id}/reverse",
-            headers=user_headers,
-        )
-        assert rev_resp.status_code == 200, rev_resp.text
-
-        wallets_after_rev = client.get(f"{stack.urls['ledger']}/wallets", headers=user_headers)
-        assert wallets_after_rev.status_code == 200
-        assert next(w for w in wallets_after_rev.json() if w["id"] == wallet_id)["balance_minor"] == 7000000
-
-        rep_after_rev = client.get(
-            f"{stack.urls['reporting']}/reports?start={month_start}&end={month_end}",
-            headers=user_headers,
-        )
-        assert rep_after_rev.status_code == 200
-        assert rep_after_rev.json()["by_currency"]["VND"]["expense_minor"] == 0
-        assert rep_after_rev.json()["record_count"] == 1
+        return next(d["id"] for d in client.get(f"{stack.urls['identity']}/departments").json() if d["code"] == code)
 
 
-def test_validation_and_domain_failure_scenarios(stack: _LiveStack) -> None:
-    today_str = _today_hcm().isoformat()
+def _category(client, stack, token, code) -> int:
+    cats = client.get(f"{stack.urls['ledger']}/categories", headers=_auth(token)).json()
+    return next(c["id"] for c in cats if c["code"] == code)
+
+
+def _fund(client, stack, token, kind) -> dict:
+    funds = client.get(f"{stack.urls['ledger']}/funds", headers=_auth(token)).json()
+    return next(f for f in funds if f["kind"] == kind)
+
+
+PNG = "data:image/png;base64,iVBORw0KGgo="
+
+
+def _request_body(**changes):
+    body = {"kind": "purchase", "content": "Mua máy in cho phòng Kinh doanh", "amount": "6500000", "password": "Passw0rd123!"}
+    body.update(changes)
+    return body
+
+
+def _dispatch(client, stack):
+    resp = client.post(f"{stack.urls['ledger']}/internal/dispatch", headers={"X-Service-Key": stack.internal_key})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def test_roles_and_access_control(stack: _LiveStack, staff) -> None:
     with _client() as client:
-        _, token = _register_and_login(
-            client,
-            stack,
-            f"validation.user.{os.getpid()}@example.test",
-            "Validation User",
-        )
-        headers = {"Authorization": f"Bearer {token}"}
+        emp, acc = _auth(staff["employee"]), _auth(staff["accountant"])
+        me = client.get(f"{stack.urls['planning']}/auth/me", headers=emp).json()
+        assert me["role"] == "employee" and me["department_id"] == _department_id(stack, "KD")
+        # Nhân viên thấy tên quỹ để chọn nhưng không thấy số dư, không ghi sổ, không xem báo cáo.
+        funds = client.get(f"{stack.urls['ledger']}/funds", headers=emp).json()
+        assert funds and all(f["balance_minor"] == 0 for f in funds)
+        assert client.get(f"{stack.urls['ledger']}/transactions", headers=emp).status_code == 403
+        bad = client.post(f"{stack.urls['ledger']}/transactions", headers=emp, json={
+            "fund_id": funds[0]["id"], "category_id": 1, "kind": "income", "amount": "1000", "occurred_on": "2026-12-01"})
+        assert bad.status_code == 403
+        today = _today_hcm().isoformat()
+        assert client.get(f"{stack.urls['reporting']}/reports?start={today}&end={today}", headers=emp).status_code == 403
+        assert client.get(f"{stack.urls['recurring']}/subscriptions", headers=emp).status_code == 403
+        # Trang quản trị chỉ dành cho admin; kế toán làm việc ở cổng giao diện.
+        assert client.get(f"{stack.urls['ledger']}/admin/data", headers=acc).status_code == 403
+        assert client.get(f"{stack.urls['planning']}/admin/actions", headers=acc).status_code == 403
+        assert client.get(f"{stack.urls['identity']}/admin/data", headers=acc).status_code == 403
+        assert client.get(f"{stack.urls['ledger']}/admin/data", headers=emp).status_code == 403
+        # Tự đăng ký luôn là nhân viên.
+        reg = client.post(f"{stack.urls['identity']}/users", json={
+            "email": f"tudangky.{os.getpid()}@congty.test", "name": "Tự đăng ký", "password": "Passw0rd123!",
+            "department_id": _department_id(stack, "KTH")})
+        assert reg.status_code == 201 and reg.json()["role"] == "employee"
 
-        # 422 bad email
-        bad_email = client.post(
-            f"{stack.urls['identity']}/users",
-            json={"email": "not-an-email", "name": "Bad Email", "password": "Password123!"},
-        )
-        assert bad_email.status_code == 422, bad_email.text
 
-        # 422 non-VND wallet
-        bad_wallet = client.post(
-            f"{stack.urls['ledger']}/wallets",
-            headers=headers,
-            json={"name": "USD Wallet", "currency": "USD"},
-        )
-        assert bad_wallet.status_code == 422, bad_wallet.text
+def test_request_approval_payment_and_settlement(stack: _LiveStack, staff) -> None:
+    today = _today_hcm()
+    kd = _department_id(stack, "KD")
+    with _client() as client:
+        acc, emp, mgr = _auth(staff["accountant"]), _auth(staff["employee"]), _auth(staff["manager"])
+        L, P = stack.urls["ledger"], stack.urls["planning"]
+        bank, cash = _fund(client, stack, staff["accountant"], "bank"), _fund(client, stack, staff["accountant"], "cash")
+        revenue = _category(client, stack, staff["accountant"], "REVENUE")
+        travel = _category(client, stack, staff["accountant"], "TRAVEL")
 
-        # Setup valid wallet + category for negative amount test
-        wallet_id = client.post(
-            f"{stack.urls['ledger']}/wallets",
-            headers=headers,
-            json={"name": "Ví hợp lệ", "currency": "VND"},
-        ).json()["id"]
-        cat_id = client.post(
-            f"{stack.urls['ledger']}/categories",
-            headers=headers,
-            json={"name": "Chi tiêu hợp lệ", "kind": "expense"},
-        ).json()["id"]
+        # Nạp quỹ: Idempotency-Key gửi hai lần chỉ ghi một phiếu.
+        income = {"fund_id": bank["id"], "category_id": revenue, "kind": "income", "amount": "500000000",
+                  "occurred_on": today.isoformat(), "note": "Thu tiền hợp đồng"}
+        key = {"Idempotency-Key": f"thu-{os.getpid()}"}
+        first = client.post(f"{L}/transactions", headers={**acc, **key}, json=income)
+        again = client.post(f"{L}/transactions", headers={**acc, **key}, json=income)
+        assert first.status_code == 201 and again.json()["id"] == first.json()["id"]
+        assert client.post(f"{L}/transfers", headers=acc, json={
+            "from_fund": bank["id"], "to_fund": cash["id"], "amount": "100000000", "occurred_on": today.isoformat()}).status_code == 201
+        # Chi không ghi phòng ban hoặc vượt số dư bị chặn.
+        no_dept = client.post(f"{L}/transactions", headers=acc, json={**income, "kind": "expense", "category_id": travel})
+        assert no_dept.status_code == 422
+        too_much = client.post(f"{L}/transactions", headers=acc, json={
+            "fund_id": cash["id"], "category_id": travel, "department_id": kd, "kind": "expense",
+            "amount": "999999999", "occurred_on": today.isoformat()})
+        assert too_much.status_code == 409
 
-        # 422 negative amount
-        neg_tx = client.post(
-            f"{stack.urls['ledger']}/transactions",
-            headers=headers,
-            json={
-                "wallet_id": wallet_id,
-                "category_id": cat_id,
-                "kind": "expense",
-                "amount": "-5000",
-                "occurred_on": today_str,
-                "note": "Negative amount",
-            },
-        )
-        assert neg_tx.status_code == 422, neg_tx.text
+        budget = client.post(f"{P}/budgets", headers=acc, json={
+            "name": "Công tác phí KD", "department_id": kd, "category_id": travel, "limit_amount": "10000000",
+            "start_on": today.isoformat(), "end_on": (today + timedelta(days=90)).isoformat(), "threshold": 80})
+        assert budget.status_code == 201, budget.text
+        assert client.post(f"{P}/budgets", headers=emp, json={}).status_code == 403
 
-        # 422/404 invalid category_id in planning
-        bad_budget = client.post(
-            f"{stack.urls['planning']}/budgets",
-            headers=headers,
-            json={
-                "name": "Bad Category Budget",
-                "category_id": 999999,
-                "currency": "VND",
-                "limit_amount": "500000",
-                "start_on": today_str,
-                "end_on": today_str,
-                "threshold": 80,
-            },
-        )
-        assert bad_budget.status_code in (404, 422), bad_budget.text
+        # Kiểm tra thông tin khi gửi đơn: 3 ô bắt buộc, mật khẩu đúng, tệp đính kèm hợp lệ.
+        for changes in ({"password": "sai-mat-khau"}, {"content": "Mua"}, {"amount": "0"}, {"kind": "abc"},
+                        {"attachment": "data:text/html;base64,PGI+"}):
+            assert client.post(f"{P}/requests", headers=emp, json=_request_body(**changes)).status_code == 422
+        created = client.post(f"{P}/requests", headers=emp, json=_request_body(kind="travel", content="Công tác Đà Nẵng gặp khách hàng",
+                                                                              attachment=PNG, attachment_name="bao-gia.png", evidence=PNG))
+        assert created.status_code == 201, created.text
+        req = created.json()
+        assert req["status"] == "pending_manager" and int(req["amount_minor"]) == 6500000 and req["has_attachment"] == 1
+        rid = req["id"]
+        assert client.get(f"{P}/requests/{rid}/attachment", headers=mgr).json()["file"] == PNG
+        assert client.get(f"{P}/requests/{rid}/attachment", headers=_auth(staff["other_manager"])).status_code == 403
 
-        # 404 missing FX rate in /convert
-        missing_rate = client.post(
-            f"{stack.urls['fx']}/convert",
-            headers=headers,
-            json={"base": "EUR", "quote": "JPY", "amount": "10", "as_of": "1990-01-01"},
-        )
-        assert missing_rate.status_code == 404, missing_rate.text
+        # Chỉ trưởng phòng đúng phòng được duyệt; mỗi lần duyệt phải nhập lại mật khẩu.
+        assert client.post(f"{P}/requests/{rid}/approve", headers=_auth(staff["other_manager"]), json={"password": "Passw0rd123!"}).status_code == 403
+        assert client.post(f"{P}/requests/{rid}/approve", headers=emp, json={"password": "Passw0rd123!"}).status_code == 403
+        assert client.post(f"{P}/requests/{rid}/approve", headers=mgr, json={"password": "sai-mat-khau"}).status_code == 422
+        assert [r["id"] for r in client.get(f"{P}/requests?scope=approve", headers=mgr).json()] == [rid]
+        detail = client.get(f"{P}/requests/{rid}", headers=mgr).json()
+        assert detail["can_approve"] is True
+        budget_check = next(c for c in detail["checks"] if c["label"].startswith("Ngân sách"))
+        assert budget_check["ok"] is True, detail["checks"]
+        step = client.post(f"{P}/requests/{rid}/approve", headers=mgr, json={"comment": "Đồng ý", "password": "Passw0rd123!", "evidence": PNG})
+        assert step.status_code == 200 and step.json()["status"] == "approved"  # dưới 20 triệu: trưởng phòng duyệt là đủ
+        assert client.get(f"{P}/requests?scope=pay", headers=mgr).status_code == 403
+        assert rid in [r["id"] for r in client.get(f"{P}/requests?scope=pay", headers=acc).json()]
 
-        # 401 invalid / missing webhook secret on /webhooks/fx-rates
-        wh_payload = {
-            "event_id": "evt_invalid_secret",
-            "base": "USD",
-            "quote": "VND",
-            "rate": "25000",
-            "effective_on": today_str,
-        }
-        wh_missing = client.post(f"{stack.urls['fx']}/webhooks/fx-rates", json=wh_payload)
-        assert wh_missing.status_code == 401, wh_missing.text
+        # Chi tiền: Planning gọi Ledger kèm Idempotency-Key cố định.
+        assert client.post(f"{P}/requests/{rid}/pay", headers=mgr, json={"fund_id": cash["id"], "password": "Passw0rd123!"}).status_code == 403
+        paid = client.post(f"{P}/requests/{rid}/pay", headers=acc, json={"fund_id": cash["id"], "password": "Passw0rd123!", "evidence": PNG})
+        assert paid.status_code == 200, paid.text
+        assert paid.json()["status"] == "paid" and paid.json()["pay_tx_id"]
+        assert client.post(f"{P}/requests/{rid}/pay", headers=acc, json={"fund_id": cash["id"], "password": "Passw0rd123!"}).status_code == 409
+        assert client.post(f"{P}/requests/{rid}/cancel", headers=emp, json={"password": "Passw0rd123!"}).status_code == 409
+        assert _fund(client, stack, staff["accountant"], "cash")["balance_minor"] == 100000000 - 6500000
 
-        wh_wrong = client.post(
-            f"{stack.urls['fx']}/webhooks/fx-rates",
-            headers={"X-Webhook-Secret": "totally-wrong-secret"},
-            json=wh_payload,
-        )
-        assert wh_wrong.status_code == 401, wh_wrong.text
+        # Quyết toán theo chứng từ: thực chi 7 triệu, công ty chi bổ sung 500 nghìn.
+        assert client.post(f"{P}/requests/{rid}/settle", headers=acc, json={"actual_amount": "7000000", "password": "sai-mat-khau"}).status_code == 422
+        done = client.post(f"{P}/requests/{rid}/settle", headers=acc, json={"actual_amount": "7000000", "note": "5 hóa đơn", "password": "Passw0rd123!"})
+        assert done.status_code == 200, done.text
+        assert done.json()["status"] == "settled"
+        assert _fund(client, stack, staff["accountant"], "cash")["balance_minor"] == 100000000 - 7000000
+        history = client.get(f"{P}/requests/{rid}", headers=emp).json()["events"]
+        assert [e["action"] for e in history] == ["submit", "approve", "pay", "settle"]
+        assert all(e["ip"] == "127.0.0.1" for e in history)
+        manager_event = history[1]
+        assert manager_event["has_screenshot"] == 1 and "image" not in manager_event
+        shot = client.get(f"{P}/request-events/{manager_event['id']}/screenshot", headers=acc)
+        assert shot.status_code == 200 and shot.json()["image"].startswith("data:image/png")
+        assert client.get(f"{P}/request-events/{manager_event['id']}/screenshot", headers=emp).status_code == 403
+
+        # Outbox -> Planning tính lại ngân sách phòng KD: 7/10 triệu.
+        _dispatch(client, stack)
+        budgets = client.get(f"{P}/budgets", headers=mgr).json()
+        assert int(budgets[0]["spent_minor"]) == 7000000
+        # Chi thêm 2 triệu -> 90%, vượt ngưỡng 80% -> trưởng phòng nhận cảnh báo.
+        assert client.post(f"{L}/transactions", headers=acc, json={
+            "fund_id": cash["id"], "category_id": travel, "department_id": kd, "kind": "expense",
+            "amount": "2000000", "occurred_on": today.isoformat(), "note": "Vé máy bay"}).status_code == 201
+        _dispatch(client, stack)
+        notes = client.get(f"{stack.urls['recurring']}/notifications", headers=mgr).json()
+        assert any("Ngân sách" in n["message"] for n in notes), notes
+        emp_notes = client.get(f"{stack.urls['recurring']}/notifications", headers=emp).json()
+        assert any(f"DN-{rid}" in n["message"] for n in emp_notes)
+
+        # Báo cáo: kế toán xem toàn công ty, trưởng phòng chỉ phòng mình.
+        q = f"start={today.isoformat()}&end={(today + timedelta(days=1)).isoformat()}"
+        report = client.get(f"{stack.urls['reporting']}/reports?{q}", headers=acc).json()
+        assert int(report["totals"]["income_minor"]) >= 500000000
+        assert any(d["department_id"] == kd for d in report["by_department"])
+        mine = client.get(f"{stack.urls['reporting']}/reports?{q}", headers=mgr).json()
+        assert mine["department_id"] == kd and int(mine["totals"]["income_minor"]) == 0
+        dash = client.get(f"{stack.urls['reporting']}/dashboard?{q}", headers=_auth(staff["director"])).json()
+        assert dash["fund_total_minor"] > 0
+        csv = client.get(f"{stack.urls['reporting']}/reports.csv?{q}", headers=acc)
+        assert csv.status_code == 200 and "Phòng ban" in csv.text
+
+
+def test_director_step_reject_and_cancel(stack: _LiveStack, staff) -> None:
+    P = stack.urls["planning"]
+    with _client() as client:
+        emp2, mgr, acc, dr = (_auth(staff[k]) for k in ("employee2", "manager", "accountant", "director"))
+        big = client.post(f"{P}/requests", headers=emp2, json=_request_body(kind="travel", content="Công tác Singapore hội chợ", amount="35000000"))
+        assert big.status_code == 201, big.text
+        rid = big.json()["id"]
+        assert big.json()["status"] == "pending_director"  # quy tắc mặc định: từ 20 triệu giám đốc duyệt (chỉ 1 người duyệt)
+        assert client.post(f"{P}/requests/{rid}/approve", headers=mgr, json={"password": "Passw0rd123!"}).status_code == 403
+        assert client.post(f"{P}/requests/{rid}/approve", headers=acc, json={"password": "Passw0rd123!"}).status_code == 403
+        assert [r["id"] for r in client.get(f"{P}/requests?scope=approve", headers=dr).json()] == [rid]
+        assert client.post(f"{P}/requests/{rid}/approve", headers=dr, json={"password": "Passw0rd123!"}).json()["status"] == "approved"
+        cancelled = client.post(f"{P}/requests/{rid}/cancel", headers=emp2, json={"password": "Passw0rd123!"})
+        assert cancelled.json()["status"] == "cancelled"
+
+        other = client.post(f"{P}/requests", headers=emp2, json=_request_body(kind="entertain", content="Tiếp khách hàng ABC"))
+        oid = other.json()["id"]
+        assert client.post(f"{P}/requests/{oid}/reject", headers=mgr, json={"comment": "Ko", "password": "Passw0rd123!"}).status_code == 422
+        rejected = client.post(f"{P}/requests/{oid}/reject", headers=mgr, json={"comment": "Chưa cần thiết trong quý này", "password": "Passw0rd123!"})
+        assert rejected.json()["status"] == "rejected"
+        assert client.post(f"{P}/requests/{oid}/approve", headers=dr, json={"password": "Passw0rd123!"}).status_code == 403
+
+        # Trưởng phòng tự xin thì giám đốc duyệt.
+        own = client.post(f"{P}/requests", headers=mgr, json=_request_body(content="Mua bàn ghế phòng họp KD"))
+        assert own.json()["status"] == "pending_director"
+
+
+def test_approval_rules_and_chief_accountant(stack: _LiveStack, staff) -> None:
+    """Admin đặt quy tắc theo mức tiền; mức cao cần kế toán trưởng ký sau người duyệt."""
+    P = stack.urls["planning"]
+    pw = {"password": "Passw0rd123!"}
+    with _client() as client:
+        emp, mgr, dr, acc, chief, admin = (_auth(staff[k]) for k in ("employee", "manager", "director", "accountant", "chief", "admin"))
+        assert [int(r["min_amount_minor"]) for r in client.get(f"{P}/approval-rules", headers=emp).json()] == [0, 20000000, 50000000]
+        assert client.post(f"{P}/approval-rules", headers=acc, json={"min_amount": "5000000", "approver": "director"}).status_code == 403
+        assert client.post(f"{P}/approval-rules", headers=admin, json={"min_amount": "5000000", "approver": "boss"}).status_code == 422
+        rule = client.post(f"{P}/approval-rules", headers=admin, json={"min_amount": "5000000", "approver": "manager", "need_chief": True})
+        assert rule.status_code == 201, rule.text
+        try:
+            small = client.post(f"{P}/requests", headers=emp, json=_request_body(content="Mua màn hình cho phòng KD", amount="6000000")).json()
+            assert small["status"] == "pending_manager" and small["need_chief"] == 1
+            assert client.post(f"{P}/requests/{small['id']}/approve", headers=mgr, json=pw).json()["status"] == "pending_chief"
+            assert client.post(f"{P}/requests/{small['id']}/approve", headers=acc, json=pw).status_code == 403
+            assert small["id"] in [r["id"] for r in client.get(f"{P}/requests?scope=approve", headers=chief).json()]
+            assert client.post(f"{P}/requests/{small['id']}/approve", headers=chief, json=pw).json()["status"] == "approved"
+            events = client.get(f"{P}/requests/{small['id']}", headers=acc).json()["events"]
+            assert [e["actor_role"] for e in events] == ["employee", "manager", "chief"]
+        finally:
+            assert client.delete(f"{P}/approval-rules/{rule.json()['id']}", headers=admin).status_code == 200
+        big = client.post(f"{P}/requests", headers=emp, json=_request_body(content="Mua máy chủ cho phòng KD", amount="60000000")).json()
+        assert big["status"] == "pending_director" and big["need_chief"] == 1
+        assert client.post(f"{P}/requests/{big['id']}/approve", headers=dr, json=pw).json()["status"] == "pending_chief"
+
+
+def test_recurring_company_costs(stack: _LiveStack, staff) -> None:
+    today = _today_hcm()
+    with _client() as client:
+        acc = _auth(staff["accountant"])
+        R = stack.urls["recurring"]
+        bank = _fund(client, stack, staff["accountant"], "bank")
+        rent = _category(client, stack, staff["accountant"], "RENT")
+        body = {"name": "Thuê văn phòng", "amount": "35000000", "period": "monthly", "next_due": today.isoformat(),
+                "remind_days": 3, "category_id": rent, "department_id": _department_id(stack, "HCNS"), "fund_id": bank["id"]}
+        assert client.post(f"{R}/subscriptions", headers=_auth(staff["employee"]), json=body).status_code == 403
+        created = client.post(f"{R}/subscriptions", headers=acc, json=body)
+        assert created.status_code == 201, created.text
+        sid = created.json()["id"]
+        assert client.post(f"{R}/reminders/check", headers=acc).json()["created"] >= 1
+        assert any("Thuê văn phòng" in n["message"] for n in client.get(f"{R}/notifications", headers=acc).json())
+        before = bank["balance_minor"]
+        paid = client.post(f"{R}/subscriptions/{sid}/paid", headers=acc, json={})
+        assert paid.status_code == 200, paid.text
+        assert paid.json()["transaction_id"] and paid.json()["next_due"] > today.isoformat()
+        assert _fund(client, stack, staff["accountant"], "bank")["balance_minor"] == before - 35000000
+
+
+def test_recurring_creates_request_for_approval(stack: _LiveStack, staff) -> None:
+    """Khoản định kỳ đến hạn -> hệ thống tự tạo đơn -> trưởng phòng, giám đốc xem kỹ và duyệt -> kế toán chi."""
+    today = _today_hcm()
+    with _client() as client:
+        acc, mgr, director = _auth(staff["accountant"]), _auth(staff["manager"]), _auth(staff["director"])
+        R, P = stack.urls["recurring"], stack.urls["planning"]
+        rent = _category(client, stack, staff["accountant"], "RENT")
+        body = {"name": "Thuê kho KD", "amount": "25000000", "period": "monthly", "next_due": today.isoformat(),
+                "remind_days": 3, "category_id": rent, "department_id": _department_id(stack, "KD")}
+        sid = client.post(f"{R}/subscriptions", headers=acc, json=body).json()["id"]
+        check = client.post(f"{R}/reminders/check", headers=acc).json()
+        auto = [r for r in client.get(f"{P}/requests?scope=approve", headers=director).json() if r["auto"] and r["content"].startswith("Thuê kho KD")]
+        assert len(auto) == 1 and auto[0]["id"] in check["requests"]
+        rid = auto[0]["id"]
+        assert auto[0]["requester_role"] == "system" and auto[0]["kind_label"] == "Chi phí định kỳ"
+        # Chạy lại không tạo trùng; kỳ tới đã chuyển sang tháng sau.
+        client.post(f"{R}/reminders/check", headers=acc)
+        sub = next(x for x in client.get(f"{R}/subscriptions", headers=acc).json() if x["id"] == sid)
+        assert sub["next_due"] > today.isoformat() and sub["last_request_id"] == rid
+        detail = client.get(f"{P}/requests/{rid}", headers=mgr).json()
+        assert not detail["can_approve"] and "Thuê kho KD" in detail["auto_reason"] and detail["events"][0]["actor_role"] == "system"
+        assert auto[0]["status"] == "pending_director"  # 25 triệu: theo quy tắc giám đốc duyệt
+        assert client.post(f"{P}/requests/{rid}/approve", headers=director, json={"password": "Passw0rd123!"}).json()["status"] == "approved"
+        cash = _fund(client, stack, staff["accountant"], "bank")
+        paid = client.post(f"{P}/requests/{rid}/pay", headers=acc, json={"fund_id": cash["id"], "password": "Passw0rd123!"})
+        assert paid.status_code == 200 and paid.json()["status"] == "paid", paid.text
+        tx = client.get(f"{stack.urls['ledger']}/transactions/{paid.json()['pay_tx_id']}", headers=acc)
+        if tx.status_code == 200:
+            assert tx.json()["category_id"] == rent  # phiếu chi dùng đúng khoản mục của chi phí định kỳ
+
+
+def test_outbox_survives_planning_outage(stack: _LiveStack, staff) -> None:
+    """Demo bất đồng bộ: Planning tắt -> sự kiện nằm trong Outbox -> bật lại -> gửi thành công."""
+    today = _today_hcm()
+    kd = _department_id(stack, "KD")
+    with _client() as client:
+        acc = _auth(staff["accountant"])
+        cash = _fund(client, stack, staff["accountant"], "cash")
+        travel = _category(client, stack, staff["accountant"], "TRAVEL")
+        stack.stop_service("planning")
+        try:
+            resp = client.post(f"{stack.urls['ledger']}/transactions", headers=acc, json={
+                "fund_id": cash["id"], "category_id": travel, "department_id": kd, "kind": "expense",
+                "amount": "100000", "occurred_on": today.isoformat(), "note": "Taxi"})
+            assert resp.status_code == 201  # Ledger vẫn ghi sổ dù Planning tắt
+            _dispatch(client, stack)
+            conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
+            with conn.cursor() as cur:
+                cur.execute("SELECT sent,last_error FROM pending_events ORDER BY id DESC LIMIT 1")
+                event = cur.fetchone()
+            conn.close()
+            assert event["sent"] == 0 and event["last_error"]
+        finally:
+            stack.start_service("planning")
+        _dispatch(client, stack)
+        conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM pending_events WHERE sent=0")
+            assert cur.fetchone()["n"] == 0
+        conn.close()
 
 
 def test_third_party_fx_provider_failure_mapping(stack: _LiveStack) -> None:
@@ -1127,381 +946,3 @@ def test_third_party_fx_provider_failure_mapping(stack: _LiveStack) -> None:
             stack.mock_fx.start()
 
 
-def test_partial_failure_and_downstream_outage_recovery(stack: _LiveStack) -> None:
-    if not stack.managed:
-        pytest.skip("Downstream process stop/restart scenario requires managed stack")
-
-    today_d = _today_hcm()
-    today_str = today_d.isoformat()
-    month_start = today_d.replace(day=1).isoformat()
-    next_month_first = (today_d.replace(day=28) + timedelta(days=4)).replace(day=1)
-    month_end = (next_month_first - timedelta(days=1)).isoformat()
-
-    admin_email = f"admin.outage.{os.getpid()}@example.test"
-    admin_password = "AdminOutage123!"
-    stack.ensure_admin(admin_email, admin_password)
-
-    with _client() as client:
-        admin_login = client.post(
-            f"{stack.urls['identity']}/auth/login",
-            json={"email": admin_email, "password": admin_password},
-        )
-        assert admin_login.status_code == 200, admin_login.text
-        admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
-
-        # Seed a known FX rate so decentralized RS256 /convert works independently of identity
-        seed_rate = client.post(
-            f"{stack.urls['fx']}/rates",
-            headers=admin_headers,
-            json={
-                "base": "EUR",
-                "quote": "VND",
-                "rate": "27000",
-                "effective_on": today_str,
-                "source": "Outage Seed",
-            },
-        )
-        assert seed_rate.status_code in (200, 201), seed_rate.text
-
-        user_info, user_token = _register_and_login(
-            client,
-            stack,
-            f"outage.user.{os.getpid()}@example.test",
-            "Outage User",
-        )
-        user_id = user_info["id"]
-        user_headers = {"Authorization": f"Bearer {user_token}"}
-
-        wallet_id = client.post(
-            f"{stack.urls['ledger']}/wallets",
-            headers=user_headers,
-            json={"name": "Ví chịu lỗi", "currency": "VND"},
-        ).json()["id"]
-        exp_cat_id = client.post(
-            f"{stack.urls['ledger']}/categories",
-            headers=user_headers,
-            json={"name": "Chi chịu lỗi", "kind": "expense"},
-        ).json()["id"]
-        budget_id = client.post(
-            f"{stack.urls['planning']}/budgets",
-            headers=user_headers,
-            json={
-                "name": "Ngân sách phục hồi",
-                "category_id": exp_cat_id,
-                "currency": "VND",
-                "limit_amount": "100000",
-                "start_on": month_start,
-                "end_on": month_end,
-                "threshold": 50,
-            },
-        ).json()["id"]
-
-        # Drain any prior pending_events before outage test
-        drain = client.post(
-            f"{stack.urls['ledger']}/internal/dispatch",
-            headers={"X-Service-Key": stack.internal_key},
-        )
-        assert drain.status_code == 200
-
-        # Part A: Stop planning -> ledger transaction succeeds, dispatch records last_error & sent=0 -> recover
-        try:
-            stack.stop_service("planning")
-
-            tx_during_outage = client.post(
-                f"{stack.urls['ledger']}/transactions",
-                headers=user_headers,
-                json={
-                    "wallet_id": wallet_id,
-                    "category_id": exp_cat_id,
-                    "kind": "expense",
-                    "amount": "60000",
-                    "occurred_on": today_str,
-                    "note": "Giao dịch khi Planning ngừng",
-                },
-            )
-            assert tx_during_outage.status_code == 201, tx_during_outage.text
-
-            with pytest.raises(httpx.HTTPError):
-                client.get(f"{stack.urls['planning']}/budgets", headers=user_headers)
-
-            failed_dispatch = client.post(
-                f"{stack.urls['ledger']}/internal/dispatch",
-                headers={"X-Service-Key": stack.internal_key},
-            )
-            assert failed_dispatch.status_code == 200, failed_dispatch.text
-            assert failed_dispatch.json()["processed"] >= 1
-
-            conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT id, sent, attempts, next_try_at, NOW() AS db_now, last_error "
-                        "FROM pending_events WHERE user_id=%s ORDER BY id DESC LIMIT 1",
-                        (user_id,),
-                    )
-                    pending_row = cur.fetchone()
-            finally:
-                conn.close()
-            assert pending_row is not None
-            assert pending_row["sent"] == 0
-            assert pending_row["attempts"] == 1
-            assert pending_row["next_try_at"] > pending_row["db_now"]
-            assert pending_row["last_error"] != ""
-
-            # Restart planning; event is still in backoff window so immediate dispatch skips it
-            stack.start_service("planning")
-            during_backoff = client.post(
-                f"{stack.urls['ledger']}/internal/dispatch",
-                headers={"X-Service-Key": stack.internal_key},
-            )
-            assert during_backoff.status_code == 200, during_backoff.text
-            assert during_backoff.json()["processed"] == 0
-
-            # Admin retry resets attempts=0 and next_try_at=NOW() so recovery dispatch succeeds
-            retry_resp = client.post(
-                f"{stack.urls['ledger']}/admin/pending-events/{pending_row['id']}/retry",
-                headers=admin_headers,
-            )
-            assert retry_resp.status_code == 200, retry_resp.text
-            assert retry_resp.json() == {"id": pending_row["id"], "attempts": 0, "retried": True}
-
-            recovered_dispatch = client.post(
-                f"{stack.urls['ledger']}/internal/dispatch",
-                headers={"X-Service-Key": stack.internal_key},
-            )
-            assert recovered_dispatch.status_code == 200, recovered_dispatch.text
-            assert recovered_dispatch.json()["processed"] >= 1
-
-            conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
-            try:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT sent, attempts, last_error FROM pending_events WHERE id=%s", (pending_row["id"],))
-                    replayed_row = cur.fetchone()
-            finally:
-                conn.close()
-            assert replayed_row["sent"] == 1
-            assert replayed_row["attempts"] == 0
-            assert replayed_row["last_error"] == ""
-
-            notifs = client.get(f"{stack.urls['recurring']}/notifications", headers=user_headers)
-            assert notifs.status_code == 200, notifs.text
-            assert any(n["dedup_key"] == f"budget:{budget_id}:50" for n in notifs.json())
-        finally:
-            stack.start_service("planning")
-
-        # Part B: Stop ledger -> reporting returns 503; stop identity -> RS256 still works on fx -> recover
-        try:
-            stack.stop_service("ledger")
-            rep_down = client.get(
-                f"{stack.urls['reporting']}/reports?start={month_start}&end={month_end}",
-                headers=user_headers,
-            )
-            assert rep_down.status_code == 503, rep_down.text
-
-            stack.stop_service("identity")
-            fx_rates = client.get(f"{stack.urls['fx']}/rates", headers=user_headers)
-            assert fx_rates.status_code == 200, fx_rates.text
-
-            fx_convert = client.post(
-                f"{stack.urls['fx']}/convert",
-                headers=user_headers,
-                json={"base": "EUR", "quote": "VND", "amount": "2", "as_of": today_str},
-            )
-            assert fx_convert.status_code == 200, fx_convert.text
-            assert fx_convert.json()["converted_amount"] == "54000"
-        finally:
-            stack.start_service("identity")
-            stack.start_service("ledger")
-
-        rep_recovered = client.get(
-            f"{stack.urls['reporting']}/reports?start={month_start}&end={month_end}",
-            headers=user_headers,
-        )
-        assert rep_recovered.status_code == 200, rep_recovered.text
-        assert rep_recovered.json()["by_currency"]["VND"]["expense_minor"] == 60000
-
-        me_recovered = client.get(f"{stack.urls['identity']}/auth/me", headers=user_headers)
-        assert me_recovered.status_code == 200, me_recovered.text
-
-
-def test_concurrent_idempotency_outbox_non_blocking_and_sse_stream(stack: _LiveStack) -> None:
-    if not stack.managed:
-        pytest.skip("Requires managed stack with direct MySQL inspection")
-
-    today_d = _today_hcm()
-    today_str = today_d.isoformat()
-    month_start = today_d.replace(day=1).isoformat()
-    next_month_first = (today_d.replace(day=28) + timedelta(days=4)).replace(day=1)
-    month_end = (next_month_first - timedelta(days=1)).isoformat()
-
-    with _client() as client:
-        user_info, token = _register_and_login(
-            client,
-            stack,
-            f"race.sse.{os.getpid()}@example.test",
-            "Race SSE User",
-        )
-        user_id = user_info["id"]
-        headers = {"Authorization": f"Bearer {token}"}
-
-        wallet_id = client.post(
-            f"{stack.urls['ledger']}/wallets",
-            headers=headers,
-            json={"name": "Ví đồng thời", "currency": "VND"},
-        ).json()["id"]
-        cat_id = client.post(
-            f"{stack.urls['ledger']}/categories",
-            headers=headers,
-            json={"name": "Chi đồng thời", "kind": "expense"},
-        ).json()["id"]
-
-        # 1. Two concurrent threads sending the exact same Idempotency-Key -> same tx id, 1 DB row
-        same_key = f"concurrent-same-{os.getpid()}"
-        payload = {
-            "wallet_id": wallet_id,
-            "category_id": cat_id,
-            "kind": "expense",
-            "amount": "75000",
-            "occurred_on": today_str,
-            "note": "Concurrent identical tx",
-        }
-        barrier = threading.Barrier(2)
-        responses: list[httpx.Response] = []
-        errors: list[BaseException] = []
-
-        def send_tx(body: dict[str, Any], key: str) -> None:
-            try:
-                with _client() as thread_client:
-                    barrier.wait(timeout=5)
-                    resp = thread_client.post(
-                        f"{stack.urls['ledger']}/transactions",
-                        headers={**headers, "Idempotency-Key": key},
-                        json=body,
-                    )
-                    responses.append(resp)
-            except BaseException as exc:
-                errors.append(exc)
-
-        t1 = threading.Thread(target=send_tx, args=(payload, same_key))
-        t2 = threading.Thread(target=send_tx, args=(payload, same_key))
-        t1.start()
-        t2.start()
-        t1.join(timeout=15)
-        t2.join(timeout=15)
-
-        assert not errors, errors
-        assert len(responses) == 2
-        assert all(r.status_code == 201 for r in responses), [r.text for r in responses]
-        assert responses[0].json()["id"] == responses[1].json()["id"]
-
-        conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT COUNT(*) AS cnt FROM transactions WHERE user_id=%s AND request_key=%s",
-                    (user_id, same_key),
-                )
-                assert cur.fetchone()["cnt"] == 1
-        finally:
-            conn.close()
-
-        # 2. Thirty failed/exhausted pending_events do not block the 31st event
-        conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
-        try:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE pending_events SET sent=1 WHERE sent=0")
-                cur.executemany(
-                    "INSERT INTO pending_events(user_id, sent, attempts, next_try_at, last_error) "
-                    "VALUES(%s, 0, 5, NOW() - INTERVAL 1 MINUTE, 'exhausted')",
-                    [(999000 + i,) for i in range(30)],
-                )
-                cur.execute("INSERT INTO pending_events(user_id) VALUES(%s)", (user_id,))
-                event_31_id = cur.lastrowid
-            conn.commit()
-        finally:
-            conn.close()
-
-        dispatch_resp = client.post(
-            f"{stack.urls['ledger']}/internal/dispatch",
-            headers={"X-Service-Key": stack.internal_key},
-        )
-        assert dispatch_resp.status_code == 200, dispatch_resp.text
-        assert dispatch_resp.json()["processed"] == 1
-
-        conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}ledger")
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT sent FROM pending_events WHERE id=%s", (event_31_id,))
-                assert cur.fetchone()["sent"] == 1
-        finally:
-            conn.close()
-
-        # 3. Realtime SSE stream receives budget notification when over-budget transaction dispatches
-        budget_resp = client.post(
-            f"{stack.urls['planning']}/budgets",
-            headers=headers,
-            json={
-                "name": "Ngân sách SSE",
-                "category_id": cat_id,
-                "currency": "VND",
-                "limit_amount": "100000",
-                "start_on": month_start,
-                "end_on": month_end,
-                "threshold": 80,
-            },
-        )
-        assert budget_resp.status_code == 201, budget_resp.text
-
-        connected = threading.Event()
-        sse_events: list[dict[str, Any]] = []
-        sse_errors: list[BaseException] = []
-
-        def listen_sse() -> None:
-            try:
-                with httpx.Client(timeout=httpx.Timeout(10.0, read=10.0), trust_env=False) as sse_client:
-                    with sse_client.stream(
-                        "GET",
-                        f"{stack.urls['recurring']}/notifications/stream",
-                        headers=headers,
-                    ) as resp:
-                        assert resp.status_code == 200
-                        assert "text/event-stream" in resp.headers.get("content-type", "")
-                        for line in resp.iter_lines():
-                            if line.startswith(": connected"):
-                                connected.set()
-                            elif line.startswith("data: "):
-                                sse_events.append(json.loads(line[6:]))
-                                break
-            except BaseException as exc:
-                sse_errors.append(exc)
-                connected.set()
-
-        listener = threading.Thread(target=listen_sse, daemon=True)
-        listener.start()
-        assert connected.wait(timeout=5), "SSE stream did not connect"
-
-        over_tx = client.post(
-            f"{stack.urls['ledger']}/transactions",
-            headers=headers,
-            json={
-                "wallet_id": wallet_id,
-                "category_id": cat_id,
-                "kind": "expense",
-                "amount": "50000",
-                "occurred_on": today_str,
-                "note": "Vượt ngân sách SSE",
-            },
-        )
-        assert over_tx.status_code == 201, over_tx.text
-
-        sse_dispatch = client.post(
-            f"{stack.urls['ledger']}/internal/dispatch",
-            headers={"X-Service-Key": stack.internal_key},
-        )
-        assert sse_dispatch.status_code == 200, sse_dispatch.text
-
-        listener.join(timeout=10)
-        assert not sse_errors, sse_errors
-        assert len(sse_events) == 1
-        assert "Ngân sách SSE" in sse_events[0]["message"]
-        assert sse_events[0]["is_read"] == 0

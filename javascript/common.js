@@ -141,11 +141,14 @@ export function verifyJwt(token, publicKeyPem) {
     invalid,
     401,
   );
+  const dept = payload.dept;
+  requireThat(dept === undefined || dept === null || Number.isSafeInteger(dept), invalid, 401);
   return {
     id: sub,
     email: payload.email,
     name: typeof payload.name === 'string' ? payload.name : '',
     role: payload.role,
+    department_id: Number.isSafeInteger(dept) ? dept : null,
     token,
   };
 }
@@ -213,16 +216,6 @@ export function buildOpenApi(name, metadata) {
         security: [{ BearerAuth: [] }],
         responses: {
           200: { description: 'Danh sách khoản định kỳ của người dùng' },
-          401: { description: 'Cần đăng nhập' },
-        },
-      },
-    };
-    paths['/notifications/stream'] = {
-      get: {
-        summary: 'Luồng SSE đẩy thông báo thời gian thực',
-        security: [{ BearerAuth: [] }],
-        responses: {
-          200: { description: 'Luồng text/event-stream cho người dùng hiện tại' },
           401: { description: 'Cần đăng nhập' },
         },
       },
@@ -317,7 +310,7 @@ function swaggerHtml(name) {
 </body>
 </html>`;
 }
-export async function peer(name, method, route, token, body) {
+export async function peer(name, method, route, token, body, idempotencyKey) {
   const base = (
     process.env[name.toUpperCase() + '_URL'] ||
     `http://127.0.0.1:${Number(process.env.PORT_BASE || 8001) + names.indexOf(name)}`
@@ -333,6 +326,7 @@ export async function peer(name, method, route, token, body) {
           ? { Authorization: 'Bearer ' + token }
           : { 'X-Service-Key': process.env.INTERNAL_KEY || '' }),
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
         ...(requestId ? { 'X-Request-ID': requestId } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -353,13 +347,19 @@ export async function peer(name, method, route, token, body) {
   );
   return data;
 }
-export async function records(user, start, end) {
+export const FINANCE_ROLES = ['accountant', 'chief', 'director', 'admin']; // chief: kế toán trưởng
+export function allow(user, roles, message = 'Vai trò của bạn không được phép thực hiện thao tác này') {
+  requireThat(user && roles.includes(user.role), message, 403);
+}
+// Đọc phiếu thu/chi từ Ledger; departmentId = null nghĩa là toàn công ty.
+export async function records(departmentId, start, end) {
   const result = [];
+  const dept = departmentId == null ? '' : `&department_id=${departmentId}`;
   for (;;) {
     const page = await peer(
       'ledger',
       'GET',
-      `/internal/transactions/${user}?start=${start}&end=${end}&offset=${result.length}`,
+      `/internal/transactions?start=${start}&end=${end}${dept}&offset=${result.length}`,
     );
     result.push(...page);
     if (page.length < 500) return result;
@@ -409,7 +409,7 @@ export async function start(name, handler) {
     bigNumberStrings: true,
     connectionLimit: 5,
   };
-  const database = (process.env.DB_PREFIX ?? local.prefix ?? 'kthdv_') + name;
+  const database = (process.env.DB_PREFIX ?? local.prefix ?? 'kthdv_cty_') + name;
   requireThat(/^[a-zA-Z0-9_]{1,64}$/.test(database), 'Tên database không hợp lệ');
   const setup = await mysql.createConnection(config);
   try {
@@ -501,7 +501,7 @@ export async function start(name, handler) {
         let size = 0;
         for await (const chunk of request) {
           size += chunk.length;
-          requireThat(size <= 65536, 'JSON quá lớn', 413);
+          requireThat(size <= (metadata.max_body || 65536), 'JSON quá lớn', 413);
           chunks.push(chunk);
         }
         if (size) {
@@ -537,6 +537,7 @@ export async function start(name, handler) {
         if (method === 'POST' && route === '/auth/logout')
           return send(await peer('identity', method, route, user.token));
         if (route.startsWith('/admin/')) {
+          // Trang quản trị chỉ dành cho admin hệ thống; kế toán làm việc ở cổng giao diện.
           requireThat(user.role === 'admin', 'Cần quyền admin', 403);
           if (method === 'GET' && route === '/admin/actions')
             return send({
@@ -554,19 +555,14 @@ export async function start(name, handler) {
             return send(data);
           }
         }
-        const result = await handler({
-          route,
-          method,
-          body,
-          user,
-          pool,
-          url,
-          request,
-          response,
-          cors,
-          requestId,
-        });
-        if (response.headersSent || response.writableEnded) return;
+        // Thông tin máy gửi yêu cầu, dùng cho nhật ký xác thực (IP, trình duyệt, thiết bị).
+        const forwarded = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim();
+        const client = {
+          ip: (forwarded || request.socket.remoteAddress || '').replace(/^::ffff:/, '').slice(0, 64),
+          user_agent: String(request.headers['user-agent'] || '').slice(0, 300),
+          device: String(request.headers['x-client-device'] || '').slice(0, 200),
+        };
+        const result = await handler({ route, method, body, user, pool, url, client });
         requireThat(result !== undefined, 'Không tìm thấy API', 404);
         send(result.data ?? result, result.status ?? 200);
       } catch (error) {

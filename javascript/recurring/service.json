@@ -1,47 +1,63 @@
 {
-  "schema": "\nCREATE TABLE IF NOT EXISTS subscriptions (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, name VARCHAR(120) NOT NULL,\n amount_minor BIGINT NOT NULL, currency CHAR(3) NOT NULL, period VARCHAR(10) NOT NULL,\n next_due DATE NOT NULL, anchor_day INTEGER NOT NULL, remind_days INTEGER NOT NULL,\n active INTEGER NOT NULL DEFAULT 1,\n INDEX idx_subscriptions_user (user_id, active), INDEX idx_subscriptions_active_due (active, next_due)\n);\nCREATE TABLE IF NOT EXISTS notifications (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, message VARCHAR(500) NOT NULL,\n dedup_key VARCHAR(160) NOT NULL UNIQUE, created_on DATE NOT NULL, is_read INTEGER NOT NULL DEFAULT 0,\n INDEX idx_notifications_user (user_id, is_read, id)\n);\nCREATE TABLE IF NOT EXISTS payments (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, subscription_id INTEGER NOT NULL, due_on DATE NOT NULL,\n paid_on DATE NOT NULL, amount_minor BIGINT NOT NULL, UNIQUE(subscription_id,due_on),\n FOREIGN KEY(subscription_id) REFERENCES subscriptions(id)\n);\n",
+  "schema": "\nCREATE TABLE IF NOT EXISTS subscriptions (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, name VARCHAR(120) NOT NULL,\n amount_minor BIGINT NOT NULL, currency CHAR(3) NOT NULL, period VARCHAR(10) NOT NULL,\n next_due DATE NOT NULL, anchor_day INTEGER NOT NULL, remind_days INTEGER NOT NULL,\n category_id INTEGER NOT NULL, department_id INTEGER NOT NULL, fund_id INTEGER NULL,\n active INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL,\n INDEX idx_subscriptions_active_due (active, next_due)\n);\nCREATE TABLE IF NOT EXISTS notifications (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, message VARCHAR(500) NOT NULL,\n dedup_key VARCHAR(160) NOT NULL UNIQUE, created_on DATE NOT NULL, is_read INTEGER NOT NULL DEFAULT 0,\n INDEX idx_notifications_user (user_id, is_read, id)\n);\nCREATE TABLE IF NOT EXISTS payments (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, subscription_id INTEGER NOT NULL, due_on DATE NOT NULL,\n paid_on DATE NOT NULL, amount_minor BIGINT NOT NULL, transaction_id INTEGER NULL, UNIQUE(subscription_id,due_on),\n FOREIGN KEY(subscription_id) REFERENCES subscriptions(id)\n);\nCREATE TABLE IF NOT EXISTS auto_requests (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, subscription_id INTEGER NOT NULL, due_on DATE NOT NULL,\n request_id INTEGER NOT NULL, created_on DATE NOT NULL, UNIQUE(subscription_id,due_on),\n FOREIGN KEY(subscription_id) REFERENCES subscriptions(id)\n);\n",
   "tables": {
-    "Khoản định kỳ": "SELECT * FROM subscriptions ORDER BY id DESC LIMIT 200",
-    "Thông báo": "SELECT * FROM notifications ORDER BY id DESC LIMIT 200"
+    "Chi phí định kỳ": "SELECT * FROM subscriptions ORDER BY id DESC LIMIT 200",
+    "Lịch sử thanh toán": "SELECT * FROM payments ORDER BY id DESC LIMIT 200",
+    "Thông báo": "SELECT * FROM notifications ORDER BY id DESC LIMIT 200",
+    "Đơn tự tạo": "SELECT * FROM auto_requests ORDER BY id DESC LIMIT 200"
   },
   "actions": [
     {
-      "label": "Tạo khoản định kỳ",
+      "label": "Tạo chi phí định kỳ",
       "method": "POST",
       "path": "/subscriptions",
       "body": {
-        "name": "Internet",
-        "amount": "200000",
+        "name": "Thuê văn phòng tầng 5",
+        "amount": "35000000",
         "currency": "VND",
         "period": "monthly",
-        "next_due": "2026-10-07",
-        "remind_days": 3
+        "next_due": "2027-01-05",
+        "remind_days": 5,
+        "category_id": 6,
+        "department_id": 5,
+        "fund_id": 2
       }
     },
     {
-      "label": "Sửa khoản định kỳ",
+      "label": "Danh sách chi phí định kỳ",
+      "method": "GET",
+      "path": "/subscriptions",
+      "body": null
+    },
+    {
+      "label": "Sửa chi phí định kỳ",
       "method": "PUT",
       "path": "/subscriptions/{id}",
       "body": {
-        "name": "Internet",
-        "amount": "220000",
+        "name": "Thuê văn phòng tầng 5",
+        "amount": "36000000",
         "currency": "VND",
         "period": "monthly",
-        "next_due": "2026-10-07",
-        "remind_days": 3
+        "next_due": "2027-01-05",
+        "remind_days": 5,
+        "category_id": 6,
+        "department_id": 5,
+        "fund_id": 2
       }
     },
     {
-      "label": "Dừng theo dõi",
+      "label": "Ngừng chi phí định kỳ",
       "method": "DELETE",
       "path": "/subscriptions/{id}",
       "body": null
     },
     {
-      "label": "Đánh dấu đã thanh toán",
+      "label": "Thanh toán kỳ này (lập phiếu chi)",
       "method": "POST",
       "path": "/subscriptions/{id}/paid",
-      "body": null
+      "body": {
+        "fund_id": 2
+      }
     },
     {
       "label": "Kiểm tra lịch nhắc ngay",
@@ -62,7 +78,7 @@
       "body": null
     },
     {
-      "label": "Tìm gợi ý chi định kỳ",
+      "label": "Gợi ý khoản chi lặp lại",
       "method": "GET",
       "path": "/suggestions",
       "body": null

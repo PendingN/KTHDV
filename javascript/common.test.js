@@ -58,7 +58,8 @@ test('verifyJwt accepts valid RS256 tokens and rejects expired, tampered, wrong-
       sub: '42',
       email: 'linh@example.test',
       name: 'Vũ Thuỳ Linh',
-      role: 'user',
+      role: 'employee',
+      dept: 3,
       exp: now + 3600,
     },
     privateKey,
@@ -67,7 +68,8 @@ test('verifyJwt accepts valid RS256 tokens and rejects expired, tampered, wrong-
     id: 42,
     email: 'linh@example.test',
     name: 'Vũ Thuỳ Linh',
-    role: 'user',
+    role: 'employee',
+    department_id: 3,
     token: validToken,
   });
 
@@ -78,7 +80,7 @@ test('verifyJwt accepts valid RS256 tokens and rejects expired, tampered, wrong-
   assert.equal(verifyJwt(numericSubToken, publicKey).id, 7);
 
   const expiredToken = createJwt(
-    { sub: '42', email: 'linh@example.test', role: 'user', exp: now - 10 },
+    { sub: '42', email: 'linh@example.test', role: 'employee', exp: now - 10 },
     privateKey,
   );
   assert.throws(
@@ -97,7 +99,7 @@ test('verifyJwt accepts valid RS256 tokens and rejects expired, tampered, wrong-
   );
 
   const wrongKeyToken = createJwt(
-    { sub: '42', email: 'linh@example.test', role: 'user', exp: now + 3600 },
+    { sub: '42', email: 'linh@example.test', role: 'employee', exp: now + 3600 },
     wrongKeys.privateKey,
   );
   assert.throws(

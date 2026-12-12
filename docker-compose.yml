@@ -12,7 +12,7 @@ x-backend-env: &backend-env
   DB_PORT: "3306"
   DB_USER: "${DB_USER:-root}"
   DB_PASSWORD: "${DB_PASSWORD:-}"
-  DB_PREFIX: "${DB_PREFIX:-kthdv_}"
+  DB_PREFIX: "${DB_PREFIX:-kthdv_cty_}"
   PORT_BASE: "8001"
   INTERNAL_KEY: "${INTERNAL_KEY:-kthdv-dev-internal-key-change-me}"
   JWT_PUBLIC_KEY_FILE: /keys/jwt_public.pem
@@ -206,7 +206,7 @@ services:
     environment:
       <<: *service-urls
       INTERNAL_KEY: "${INTERNAL_KEY:-kthdv-dev-internal-key-change-me}"
-      DISPATCH_INTERVAL: "${DISPATCH_INTERVAL:-5}"
+      DISPATCH_INTERVAL: "${DISPATCH_INTERVAL:-30}"
     depends_on:
       ledger-service:
         condition: service_healthy
@@ -240,16 +240,16 @@ services:
       reporting-service:
         condition: service_healthy
 
-  frontend:
+  employee-portal:
     build:
-      context: ./template
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: giao_dien/Dockerfile
     restart: unless-stopped
+    command: ["node", "main.js", "--portal"]
     environment:
       <<: *service-urls
-      NODE_ENV: production
-      HOSTNAME: 0.0.0.0
-      PORT: "3000"
+      HOST: 0.0.0.0
+      FRONTEND_PORT: "3000"
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
     depends_on:

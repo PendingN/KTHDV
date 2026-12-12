@@ -5,10 +5,12 @@ import path from "node:path";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT_BASE = Number(process.env.PORT_BASE || 8001);
-const PORT = Number(process.env.ADMIN_PORT || 8090);
+// Cùng một server: chạy với --portal thì là cổng nhân viên (mặc định 3000), không thì là trang admin (8090).
+const PORTAL = process.argv.includes("--portal");
+const PORT = Number(PORTAL ? process.env.FRONTEND_PORT || 3000 : process.env.ADMIN_PORT || 8090);
 const HOST = process.env.HOST || "127.0.0.1";
 const SERVICES = ["identity", "ledger", "planning", "recurring", "fx", "reporting"];
-const MAX_BODY = 64 * 1024;
+const MAX_BODY = 3 * 1024 * 1024; // đủ cho ảnh chụp màn hình xác thực
 
 function servicePort(name) {
   const index = SERVICES.indexOf(name);
@@ -54,9 +56,14 @@ async function proxy(request, response, service, route, search) {
       "accept",
       "idempotency-key",
       "x-request-id",
+      "user-agent",
+      "x-client-device",
     ]) {
       if (request.headers[name]) headers[name] = request.headers[name];
     }
+    // Ghi lại IP thật của người dùng để service lưu vào nhật ký xác thực.
+    const remote = (request.socket.remoteAddress || "").replace(/^::ffff:/, "");
+    headers["x-forwarded-for"] = request.headers["x-forwarded-for"] ? `${request.headers["x-forwarded-for"]}, ${remote}` : remote;
     const result = await fetch(`${upstreamBase}${route}${search}`, {
       method: request.method,
       headers,
@@ -85,6 +92,11 @@ async function proxy(request, response, service, route, search) {
 
 const server = createServer(async (request, response) => {
   const url = new URL(request.url || "/", `http://${request.headers.host || "127.0.0.1"}`);
+  if (request.method === "GET" && (url.pathname === "/portal" || (url.pathname === "/" && PORTAL))) {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(await readFile(path.join(ROOT, "portal.html"), "utf8"));
+    return;
+  }
   if (request.method === "GET" && ["/", "/admin"].includes(url.pathname)) {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     const page = await readFile(path.join(ROOT, "admin.html"), "utf8");
@@ -98,6 +110,11 @@ const server = createServer(async (request, response) => {
     response.end();
     return;
   }
+  if (request.method === "GET" && url.pathname === "/vendor/html2canvas.min.js") {
+    response.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "max-age=86400" });
+    response.end(await readFile(path.join(ROOT, "vendor", "html2canvas.min.js")));
+    return;
+  }
   const match = /^\/api\/([^/]+)(\/.*)?$/.exec(url.pathname);
   if (match) {
     await proxy(request, response, match[1], match[2] || "/", url.search);
@@ -107,7 +124,7 @@ const server = createServer(async (request, response) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Admin Node.js: http://${HOST}:${PORT}/admin`);
+  console.log(PORTAL ? `Cổng giao diện: http://${HOST}:${PORT}/` : `Admin Node.js: http://${HOST}:${PORT}/admin`);
 });
 
 function stop() {
