@@ -1,10 +1,12 @@
 {
-  "schema": "\nCREATE TABLE IF NOT EXISTS subscriptions (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, name VARCHAR(120) NOT NULL,\n amount_minor BIGINT NOT NULL, currency CHAR(3) NOT NULL, period VARCHAR(10) NOT NULL,\n next_due DATE NOT NULL, anchor_day INTEGER NOT NULL, remind_days INTEGER NOT NULL,\n category_id INTEGER NOT NULL, department_id INTEGER NOT NULL, fund_id INTEGER NULL,\n active INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL,\n INDEX idx_subscriptions_active_due (active, next_due)\n);\nCREATE TABLE IF NOT EXISTS notifications (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, message VARCHAR(500) NOT NULL,\n dedup_key VARCHAR(160) NOT NULL UNIQUE, created_on DATE NOT NULL, is_read INTEGER NOT NULL DEFAULT 0,\n INDEX idx_notifications_user (user_id, is_read, id)\n);\nCREATE TABLE IF NOT EXISTS payments (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, subscription_id INTEGER NOT NULL, due_on DATE NOT NULL,\n paid_on DATE NOT NULL, amount_minor BIGINT NOT NULL, transaction_id INTEGER NULL, UNIQUE(subscription_id,due_on),\n FOREIGN KEY(subscription_id) REFERENCES subscriptions(id)\n);\nCREATE TABLE IF NOT EXISTS auto_requests (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, subscription_id INTEGER NOT NULL, due_on DATE NOT NULL,\n request_id INTEGER NOT NULL, created_on DATE NOT NULL, UNIQUE(subscription_id,due_on),\n FOREIGN KEY(subscription_id) REFERENCES subscriptions(id)\n);\n",
+  "schema": "\nCREATE TABLE IF NOT EXISTS subscriptions (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, name VARCHAR(120) NOT NULL,\n amount_minor BIGINT NOT NULL, currency CHAR(3) NOT NULL, period VARCHAR(10) NOT NULL,\n next_due DATE NOT NULL, anchor_day INTEGER NOT NULL, remind_days INTEGER NOT NULL,\n category_id INTEGER NOT NULL, department_id INTEGER NOT NULL, fund_id INTEGER NULL,\n active INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL,\n INDEX idx_subscriptions_active_due (active, next_due)\n);\nCREATE TABLE IF NOT EXISTS notifications (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, user_id INTEGER NOT NULL, message VARCHAR(500) NOT NULL,\n dedup_key VARCHAR(160) NOT NULL UNIQUE, created_on DATE NOT NULL, is_read INTEGER NOT NULL DEFAULT 0,\n INDEX idx_notifications_user (user_id, is_read, id)\n);\nCREATE TABLE IF NOT EXISTS payments (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, subscription_id INTEGER NOT NULL, due_on DATE NOT NULL,\n paid_on DATE NOT NULL, amount_minor BIGINT NOT NULL, transaction_id INTEGER NULL, UNIQUE(subscription_id,due_on),\n FOREIGN KEY(subscription_id) REFERENCES subscriptions(id)\n);\nCREATE TABLE IF NOT EXISTS auto_requests (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, subscription_id INTEGER NOT NULL, due_on DATE NOT NULL,\n request_id INTEGER NOT NULL, created_on DATE NOT NULL, UNIQUE(subscription_id,due_on),\n FOREIGN KEY(subscription_id) REFERENCES subscriptions(id)\n);\nCREATE TABLE IF NOT EXISTS notify_settings (\n user_id INTEGER PRIMARY KEY, email VARCHAR(254) NULL, email_enabled INTEGER NOT NULL DEFAULT 0,\n telegram_chat_id VARCHAR(24) NULL, updated_at DATETIME NOT NULL\n);\nCREATE TABLE IF NOT EXISTS notification_deliveries (\n id INTEGER PRIMARY KEY AUTO_INCREMENT, notification_id INTEGER NOT NULL, channel VARCHAR(10) NOT NULL,\n target VARCHAR(254) NOT NULL, status VARCHAR(10) NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,\n last_error VARCHAR(300) NULL, created_at DATETIME NOT NULL, claimed_at DATETIME NULL, sent_at DATETIME NULL,\n UNIQUE(notification_id, channel), INDEX idx_deliveries_status (status, id),\n FOREIGN KEY(notification_id) REFERENCES notifications(id)\n);\n",
   "tables": {
     "Chi phí định kỳ": "SELECT * FROM subscriptions ORDER BY id DESC LIMIT 200",
     "Lịch sử thanh toán": "SELECT * FROM payments ORDER BY id DESC LIMIT 200",
     "Thông báo": "SELECT * FROM notifications ORDER BY id DESC LIMIT 200",
-    "Đơn tự tạo": "SELECT * FROM auto_requests ORDER BY id DESC LIMIT 200"
+    "Đơn tự tạo": "SELECT * FROM auto_requests ORDER BY id DESC LIMIT 200",
+    "Cài đặt kênh thông báo": "SELECT * FROM notify_settings ORDER BY user_id LIMIT 200",
+    "Lượt gửi email/Telegram": "SELECT * FROM notification_deliveries ORDER BY id DESC LIMIT 200"
   },
   "actions": [
     {
@@ -75,6 +77,28 @@
       "label": "Đánh dấu đã đọc",
       "method": "PATCH",
       "path": "/notifications/{id}/read",
+      "body": null
+    },
+    {
+      "label": "Xem cài đặt kênh thông báo",
+      "method": "GET",
+      "path": "/notify-settings",
+      "body": null
+    },
+    {
+      "label": "Lưu cài đặt kênh thông báo",
+      "method": "PUT",
+      "path": "/notify-settings",
+      "body": {
+        "email": "ketoan@congty.vn",
+        "email_enabled": true,
+        "telegram_chat_id": "123456789"
+      }
+    },
+    {
+      "label": "Gửi thử thông báo",
+      "method": "POST",
+      "path": "/notify-settings/test",
       "body": null
     }
   ]

@@ -6,7 +6,10 @@ Planning tính ngân sách. Outbox (pending_events) và Idempotency-Key được
 """
 
 import hashlib
+import json
+import re
 from datetime import date
+from decimal import Decimal
 from typing import Annotated, Literal
 
 from fastapi import Header, Query
@@ -59,6 +62,14 @@ CREATE TABLE IF NOT EXISTS entries (
  INDEX idx_entries_fund (fund_id),
  FOREIGN KEY(transaction_id) REFERENCES transactions(id), FOREIGN KEY(fund_id) REFERENCES funds(id)
 );
+CREATE TABLE IF NOT EXISTS statement_lines (
+ id INTEGER PRIMARY KEY AUTO_INCREMENT, fund_id INTEGER NOT NULL, line_date DATE NOT NULL,
+ amount_minor BIGINT NOT NULL, description VARCHAR(500) NOT NULL DEFAULT '', bank_ref VARCHAR(100) NOT NULL DEFAULT '',
+ line_hash CHAR(64) NOT NULL UNIQUE, imported_by INTEGER NOT NULL, imported_at DATETIME NOT NULL,
+ transaction_id INTEGER NULL UNIQUE, matched_by INTEGER NULL, match_kind VARCHAR(10) NULL,
+ INDEX idx_statement_fund_date (fund_id, line_date),
+ FOREIGN KEY(fund_id) REFERENCES funds(id), FOREIGN KEY(transaction_id) REFERENCES transactions(id)
+);
 CREATE TABLE IF NOT EXISTS pending_events (
  id INTEGER PRIMARY KEY AUTO_INCREMENT, department_id INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
  last_error VARCHAR(300) NOT NULL DEFAULT '',
@@ -69,6 +80,7 @@ CREATE TABLE IF NOT EXISTS pending_events (
     "Khoản mục": "SELECT * FROM categories ORDER BY id DESC LIMIT 200",
     "Phiếu thu/chi": "SELECT id,created_by,fund_id,category_id,department_id,kind,amount_minor,currency,occurred_on,note,reference,reversal_of FROM transactions ORDER BY id DESC LIMIT 200",
     "Outbox chờ gửi": "SELECT * FROM pending_events ORDER BY id DESC LIMIT 200",
+    "Sao kê ngân hàng": "SELECT id,fund_id,line_date,amount_minor,description,bank_ref,transaction_id,match_kind FROM statement_lines ORDER BY id DESC LIMIT 200",
 }, [
     {"label": "Tạo quỹ", "method": "POST", "path": "/funds", "body": {"name": "Quỹ phúc lợi", "kind": "welfare", "currency": "VND", "description": "Chi hiếu hỷ, du lịch"}},
     {"label": "Xem số dư các quỹ", "method": "GET", "path": "/funds", "body": None},
@@ -454,6 +466,142 @@ def transactions(current: User, start: date = date(2000, 1, 1), end: date = date
 def internal_transactions(access: Internal, start: date = date(2000, 1, 1), end: date = date(2100, 1, 1),
                           department_id: int | None = None, offset: int = Query(0, ge=0)):
     return transaction_list(start, end, 500, offset, department_id)
+
+
+# ---- Đối soát sao kê ngân hàng ----
+# Kế toán nhập sao kê (CSV đọc ở trình duyệt). Mỗi dòng sao kê được ghép với một phiếu cùng quỹ, cùng số tiền,
+# ngày gần nhau; dòng có "DN-123" trong nội dung ưu tiên ghép với phiếu chi của đề nghị DN-123.
+StatementAmount = Annotated[Decimal, Field(ge=Decimal("-1000000000000"), le=Decimal("1000000000000"))]
+
+
+class StatementLine(Model):
+    on: date
+    amount: StatementAmount  # dương: tiền vào quỹ, âm: tiền ra
+    description: Annotated[str, Field(max_length=500)] = ""
+    ref: Annotated[str, Field(max_length=100)] = ""
+
+
+class StatementImport(Model):
+    fund_id: Annotated[int, Field(gt=0)]
+    lines: Annotated[list[StatementLine], Field(min_length=1, max_length=2000)]
+
+
+class StatementImportOut(Model):
+    imported: int
+    duplicates: int
+    matched: int
+
+
+class StatementMatch(Model):
+    transaction_id: Annotated[int, Field(gt=0)]
+
+
+MATCH_BEFORE_DAYS, MATCH_AFTER_DAYS = 5, 3
+REF_PATTERN = re.compile(r"\bDN[-\s]?(\d{1,9})\b", re.IGNORECASE)
+
+
+def _signed_minor(value: Decimal, currency: str) -> int:
+    amount = money(abs(value), currency)
+    return -amount if value < 0 else amount
+
+
+def _open_candidates(db, fund_id, amount_minor, line_date):
+    """Phiếu còn hiệu lực (không phải phiếu đảo, chưa bị đảo), chưa ghép, cùng số tiền với dòng sao kê."""
+    return rows(db, """
+        SELECT t.id,t.reference,t.occurred_on,t.note FROM entries e JOIN transactions t ON t.id=e.transaction_id
+        WHERE e.fund_id=%s AND e.delta_minor=%s AND t.reversal_of IS NULL
+          AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.reversal_of=t.id)
+          AND NOT EXISTS (SELECT 1 FROM statement_lines s WHERE s.transaction_id=t.id)
+          AND t.occurred_on BETWEEN DATE_SUB(%s, INTERVAL %s DAY) AND DATE_ADD(%s, INTERVAL %s DAY)
+        ORDER BY t.id""", (fund_id, amount_minor, line_date, MATCH_BEFORE_DAYS, line_date, MATCH_AFTER_DAYS))
+
+
+def auto_match(db, fund_id, user_id) -> int:
+    matched = 0
+    lines = rows(db, "SELECT * FROM statement_lines WHERE fund_id=%s AND transaction_id IS NULL ORDER BY line_date,id", (fund_id,))
+    for line in lines:
+        candidates = _open_candidates(db, fund_id, line["amount_minor"], line["line_date"])
+        refs = {f"DN-{m}" for m in REF_PATTERN.findall(f"{line['description']} {line['bank_ref']}")}
+        by_ref = [c for c in candidates if c["reference"] in refs] if refs else []
+        pick = by_ref[0] if len(by_ref) == 1 else candidates[0] if len(candidates) == 1 and not by_ref else None
+        if pick:
+            execute(db, "UPDATE statement_lines SET transaction_id=%s,matched_by=%s,match_kind=%s WHERE id=%s",
+                    (pick["id"], user_id, "auto", line["id"]))
+            matched += 1
+    return matched
+
+
+@app.post("/statements/import", status_code=201, response_model=StatementImportOut)
+def import_statement(payload: StatementImport, current: Accountant):
+    with database("ledger") as db:
+        execute(db, "START TRANSACTION")
+        fund = locked(db, "funds", payload.fund_id, "quỹ")
+        seen: dict[tuple, int] = {}
+        imported = duplicates = 0
+        for line in payload.lines:
+            amount = _signed_minor(line.amount, fund["currency"])
+            require(amount != 0, "Dòng sao kê có số tiền bằng 0")
+            # Hai giao dịch giống hệt nhau trong cùng ngày là hợp lệ: đánh số lần xuất hiện trong tệp,
+            # nên nhập lại đúng tệp đó không tạo dòng trùng.
+            key = (line.on.isoformat(), amount, line.description.strip(), line.ref.strip())
+            seen[key] = seen.get(key, 0) + 1
+            digest = hashlib.sha256(json.dumps([fund["id"], *key, seen[key]], ensure_ascii=False).encode()).hexdigest()
+            cursor = execute(db, "INSERT IGNORE INTO statement_lines(fund_id,line_date,amount_minor,description,bank_ref,"
+                                 "line_hash,imported_by,imported_at) VALUES(%s,%s,%s,%s,%s,%s,%s,NOW())",
+                             (fund["id"], key[0], amount, key[2], key[3], digest, current["id"]))
+            imported += cursor.rowcount
+            duplicates += 1 - cursor.rowcount
+        matched = auto_match(db, fund["id"], current["id"])
+    return {"imported": imported, "duplicates": duplicates, "matched": matched}
+
+
+@app.get("/statements")
+def statements(current: User, fund_id: int, start: date = date(2000, 1, 1), end: date = date(2100, 1, 1)):
+    """Dòng sao kê kèm phiếu đã ghép, và các phiếu của quỹ trong kỳ chưa thấy trên sao kê."""
+    require(current["role"] in BOOK_READERS, "Chỉ bộ phận tài chính xem đối soát", 403)
+    require(start <= end, "Khoảng thời gian không hợp lệ")
+    with database("ledger") as db:
+        lines = rows(db, """
+            SELECT s.id,s.line_date,s.amount_minor,s.description,s.bank_ref,s.transaction_id,s.match_kind,
+                   t.reference,t.note,t.occurred_on
+            FROM statement_lines s LEFT JOIN transactions t ON t.id=s.transaction_id
+            WHERE s.fund_id=%s AND s.line_date BETWEEN %s AND %s ORDER BY s.line_date,s.id""",
+                     (fund_id, start.isoformat(), end.isoformat()))
+        missing = rows(db, """
+            SELECT t.id,t.occurred_on,e.delta_minor AS amount_minor,t.reference,t.note,t.kind
+            FROM entries e JOIN transactions t ON t.id=e.transaction_id
+            WHERE e.fund_id=%s AND t.occurred_on BETWEEN %s AND %s AND t.reversal_of IS NULL
+              AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.reversal_of=t.id)
+              AND NOT EXISTS (SELECT 1 FROM statement_lines s WHERE s.transaction_id=t.id)
+            ORDER BY t.occurred_on,t.id""", (fund_id, start.isoformat(), end.isoformat()))
+    return {"lines": lines, "unmatched_transactions": missing,
+            "summary": {"lines": len(lines), "matched": sum(1 for x in lines if x["transaction_id"]),
+                        "unmatched_lines": sum(1 for x in lines if not x["transaction_id"]),
+                        "unmatched_transactions": len(missing)}}
+
+
+@app.post("/statements/{line_id}/match")
+def match_statement(line_id: int, payload: StatementMatch, current: Accountant):
+    with database("ledger") as db:
+        execute(db, "START TRANSACTION")
+        line = locked(db, "statement_lines", line_id, "dòng sao kê")
+        require(line["transaction_id"] is None, "Dòng sao kê đã được ghép, bỏ ghép trước", 409)
+        entry = execute(db, "SELECT e.delta_minor,t.reversal_of FROM entries e JOIN transactions t ON t.id=e.transaction_id "
+                            "WHERE e.transaction_id=%s AND e.fund_id=%s", (payload.transaction_id, line["fund_id"])).fetchone()
+        require(entry is not None, "Phiếu không thuộc quỹ của sao kê", 404)
+        require(entry["delta_minor"] == line["amount_minor"], "Số tiền phiếu khác số tiền trên sao kê")
+        execute(db, "UPDATE statement_lines SET transaction_id=%s,matched_by=%s,match_kind='manual' WHERE id=%s",
+                (payload.transaction_id, current["id"], line_id))
+    return {"id": line_id, "transaction_id": payload.transaction_id}
+
+
+@app.delete("/statements/{line_id}/match")
+def unmatch_statement(line_id: int, current: Accountant):
+    with database("ledger") as db:
+        execute(db, "START TRANSACTION")
+        locked(db, "statement_lines", line_id, "dòng sao kê")
+        execute(db, "UPDATE statement_lines SET transaction_id=NULL,matched_by=NULL,match_kind=NULL WHERE id=%s", (line_id,))
+    return {"id": line_id, "transaction_id": None}
 
 
 @app.post("/internal/dispatch", response_model=DispatchOut)

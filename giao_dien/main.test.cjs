@@ -34,6 +34,18 @@ test("Node admin serves the page and proxies the selected service", async () => 
   });
   assert.equal(result.status, 200);
   assert.deepEqual(await result.json(), { method: "GET", url: "/health?check=1", body: "" });
+
+  // Chỉ các script trong danh sách được phục vụ; đường dẫn khác (kể cả lách thư mục) thì không.
+  for (const file of ["/vendor/html2canvas.min.js", "/vendor/qrcode.js", "/vietqr.js", "/statement.js"]) {
+    const res = await fetch(origin + file);
+    assert.equal(res.status, 200, file);
+    assert.match(res.headers.get("content-type"), /javascript/);
+  }
+  for (const file of ["/vendor/qrcode.LICENSE", "/main.js", "/vendor/..%2Fmain.js"]) {
+    const res = await fetch(origin + file);
+    assert.notEqual(res.status, 200, file);
+    await res.arrayBuffer();
+  }
 });
 
 after(() => {

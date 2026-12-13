@@ -1,7 +1,12 @@
+import base64
 import hashlib
+import hmac
+import re
 import secrets
+import struct
 import time
 from typing import Annotated
+from urllib.parse import quote
 
 import email_validator
 from fastapi import Depends, HTTPException
@@ -53,6 +58,16 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS sessions (
  token_hash CHAR(64) PRIMARY KEY, user_id INTEGER NOT NULL, expires_at DOUBLE NOT NULL,
  INDEX idx_sessions_user_exp (user_id, expires_at),
+ FOREIGN KEY(user_id) REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS user_bank_accounts (
+ user_id INTEGER PRIMARY KEY, bank_bin CHAR(6) NOT NULL, account_no VARCHAR(19) NOT NULL,
+ account_name VARCHAR(60) NOT NULL, updated_at DOUBLE NOT NULL,
+ FOREIGN KEY(user_id) REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS user_totp (
+ user_id INTEGER PRIMARY KEY, secret VARCHAR(64) NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
+ last_step BIGINT NOT NULL DEFAULT 0, created_at DOUBLE NOT NULL,
  FOREIGN KEY(user_id) REFERENCES users(id)
 );
 """
@@ -110,6 +125,41 @@ class UserUpdate(Model):
     active: bool | None = None
     role: Role | None = None
     department_id: Annotated[int, Field(gt=0)] | None = None
+    reset_totp: bool | None = None  # nhân viên mất điện thoại: admin tắt xác thực 2 lớp để bật lại
+
+
+class BankAccount(Model):
+    bank_bin: Annotated[str, Field(pattern=r"^\d{6}$")]
+    account_no: Annotated[str, Field(pattern=r"^[0-9A-Za-z]{4,19}$")]
+    account_name: Annotated[str, Field(min_length=2, max_length=60, pattern=r"^[A-Za-z0-9 .\-]+$")]
+
+
+class BankAccountOut(Model):
+    bank_bin: str | None = None
+    account_no: str | None = None
+    account_name: str | None = None
+
+
+class PasswordOnly(Model):
+    password: Annotated[str, Field(min_length=1, max_length=128)]
+
+
+class TotpCode(Model):
+    code: Annotated[str, Field(pattern=r"^\d{6}$")]
+
+
+class TotpDisable(Model):
+    password: Annotated[str, Field(min_length=1, max_length=128)]
+    code: Annotated[str, Field(pattern=r"^\d{6}$")]
+
+
+class TotpSetupOut(Model):
+    secret: str
+    uri: str
+
+
+class SecurityOut(Model):
+    totp_enabled: bool
 
 
 class Department(Model):
@@ -301,6 +351,128 @@ def logout(current: User):
     return {"message": "Đã đăng xuất"}
 
 
+# ---- Xác thực 2 lớp (TOTP, RFC 6238): mã 6 số đổi mỗi 30 giây trong ứng dụng như Google Authenticator ----
+TOTP_STEP = 30
+
+
+def totp_code(secret: str, step: int) -> str:
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
+    digest = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    number = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{number % 1_000_000:06d}"
+
+
+def totp_match(secret: str, code: str, last_step: int, now: float | None = None) -> int | None:
+    """Trả về bước thời gian khớp (lệch tối đa ±1 bước cho đồng hồ điện thoại), hoặc None.
+
+    Mã đã dùng (bước <= last_step) bị từ chối để không ai dùng lại mã vừa nhìn thấy.
+    """
+    current = int((time.time() if now is None else now) // TOTP_STEP)
+    for step in (current - 1, current, current + 1):
+        if step > last_step and hmac.compare_digest(totp_code(secret, step), code):
+            return step
+    return None
+
+
+def check_totp(db, user_id: int, code: str | None) -> None:
+    row = execute(db, "SELECT * FROM user_totp WHERE user_id=%s AND enabled=1 FOR UPDATE", (user_id,)).fetchone()
+    require(row is not None, "Khoản này cần xác thực 2 lớp. Vào Cài đặt để bật trước khi thực hiện.", 403)
+    require(code is not None and re.fullmatch(r"\d{6}", code), "Nhập mã xác thực 6 số trong ứng dụng", 422)
+    step = totp_match(row["secret"], code, int(row["last_step"]))
+    require(step is not None, "Mã xác thực 2 lớp không đúng hoặc đã dùng", 422)
+    execute(db, "UPDATE user_totp SET last_step=%s WHERE user_id=%s", (step, user_id))
+
+
+def _password_ok(db, user_id: int, password: str) -> dict:
+    """Kiểm tra mật khẩu, tính lượt sai như khi đăng nhập (sai 5 lần khóa 2 phút)."""
+    now = time.time()
+    account = execute(db, "SELECT * FROM users WHERE id=%s FOR UPDATE", (user_id,)).fetchone()
+    require(account is not None and account["active"], "Tài khoản không hoạt động", 403)
+    if account["locked_until"] > now:
+        raise HTTPException(429, "Nhập sai mật khẩu nhiều lần, thử lại sau 2 phút")
+    if not password_valid(password, account["password"]):
+        failures = account["failures"] + 1
+        execute(db, "UPDATE users SET failures=%s,locked_until=%s WHERE id=%s", (
+            failures, now + 120 if failures >= 5 else 0, account["id"]))
+        db.commit()
+        raise HTTPException(401, "Mật khẩu xác thực không đúng")
+    execute(db, "UPDATE users SET failures=0 WHERE id=%s", (account["id"],))
+    return account
+
+
+@app.get("/me/security", response_model=SecurityOut)
+def my_security(current: User):
+    with database("identity") as db:
+        row = execute(db, "SELECT enabled FROM user_totp WHERE user_id=%s", (current["id"],)).fetchone()
+    return {"totp_enabled": bool(row and row["enabled"])}
+
+
+@app.post("/me/totp/setup", response_model=TotpSetupOut)
+def totp_setup(payload: PasswordOnly, current: User):
+    """Tạo khóa bí mật mới (chưa bật). Người dùng quét mã QR rồi nhập mã 6 số để bật."""
+    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+    with database("identity") as db:
+        execute(db, "START TRANSACTION")
+        try:
+            _password_ok(db, current["id"], payload.password)
+        except HTTPException as error:
+            if error.status_code == 401:
+                raise HTTPException(422, error.detail) from error
+            raise
+        existing = execute(db, "SELECT enabled FROM user_totp WHERE user_id=%s FOR UPDATE", (current["id"],)).fetchone()
+        require(not (existing and existing["enabled"]), "Xác thực 2 lớp đang bật. Tắt trước nếu muốn đổi điện thoại.", 409)
+        execute(db, "REPLACE INTO user_totp(user_id,secret,enabled,last_step,created_at) VALUES(%s,%s,0,0,%s)",
+                (current["id"], secret, time.time()))
+    label = quote(f"Finova:{current['email']}")
+    return {"secret": secret, "uri": f"otpauth://totp/{label}?secret={secret}&issuer=Finova&digits=6&period={TOTP_STEP}"}
+
+
+@app.post("/me/totp/enable", response_model=SecurityOut)
+def totp_enable(payload: TotpCode, current: User):
+    with database("identity") as db:
+        execute(db, "START TRANSACTION")
+        row = execute(db, "SELECT * FROM user_totp WHERE user_id=%s FOR UPDATE", (current["id"],)).fetchone()
+        require(row is not None and not row["enabled"], "Chưa tạo mã QR hoặc xác thực 2 lớp đã bật", 409)
+        step = totp_match(row["secret"], payload.code, int(row["last_step"]))
+        require(step is not None, "Mã chưa đúng. Kiểm tra giờ trên điện thoại rồi nhập mã mới.", 422)
+        execute(db, "UPDATE user_totp SET enabled=1,last_step=%s WHERE user_id=%s", (step, current["id"]))
+    return {"totp_enabled": True}
+
+
+@app.post("/me/totp/disable", response_model=SecurityOut)
+def totp_disable(payload: TotpDisable, current: User):
+    with database("identity") as db:
+        execute(db, "START TRANSACTION")
+        try:
+            _password_ok(db, current["id"], payload.password)
+        except HTTPException as error:
+            if error.status_code == 401:
+                raise HTTPException(422, error.detail) from error
+            raise
+        check_totp(db, current["id"], payload.code)
+        execute(db, "DELETE FROM user_totp WHERE user_id=%s", (current["id"],))
+    return {"totp_enabled": False}
+
+
+@app.get("/me/bank-account", response_model=BankAccountOut)
+def my_bank_account(current: User):
+    """Tài khoản nhận tiền của chính mình: điền sẵn khi xin kinh phí để kế toán chuyển khoản bằng VietQR."""
+    with database("identity") as db:
+        row = execute(db, "SELECT bank_bin,account_no,account_name FROM user_bank_accounts WHERE user_id=%s",
+                      (current["id"],)).fetchone()
+    return row or {}
+
+
+@app.put("/me/bank-account", response_model=BankAccountOut)
+def save_bank_account(payload: BankAccount, current: User):
+    values = (payload.bank_bin, payload.account_no, payload.account_name.upper())
+    with database("identity") as db:
+        execute(db, "REPLACE INTO user_bank_accounts(user_id,bank_bin,account_no,account_name,updated_at) "
+                    "VALUES(%s,%s,%s,%s,%s)", (current["id"], *values, time.time()))
+    return dict(zip(("bank_bin", "account_no", "account_name"), values))
+
+
 class SessionCheck(Model):
     jti: Annotated[str, Field(min_length=1, max_length=64)]
 
@@ -325,25 +497,23 @@ def check_session(payload: SessionCheck, access: Internal):
 class VerifyPassword(Model):
     user_id: Annotated[int, Field(gt=0)]
     password: Annotated[str, Field(min_length=1, max_length=128)]
+    otp: Annotated[str, Field(max_length=6)] | None = None
+    require_otp: bool = False
 
 
 @app.post("/internal/verify-password", response_model=MessageOut)
 def verify_password(payload: VerifyPassword, access: Internal):
-    """Xác thực lại mật khẩu khi ký duyệt/gửi đề nghị. Sai 5 lần khóa 2 phút như khi đăng nhập."""
-    now = time.time()
+    """Xác thực lại mật khẩu khi ký duyệt/gửi đề nghị. Sai 5 lần khóa 2 phút như khi đăng nhập.
+
+    Khoản chi lớn (require_otp) cần thêm mã xác thực 2 lớp; mật khẩu sai thì không xét mã.
+    """
     with database("identity") as db:
         execute(db, "START TRANSACTION")
-        account = execute(db, "SELECT * FROM users WHERE id=%s FOR UPDATE", (payload.user_id,)).fetchone()
-        require(account is not None and account["active"], "Tài khoản không hoạt động", 403)
-        if account["locked_until"] > now:
-            raise HTTPException(429, "Nhập sai mật khẩu nhiều lần, thử lại sau 2 phút")
-        if not password_valid(payload.password, account["password"]):
-            failures = account["failures"] + 1
-            execute(db, "UPDATE users SET failures=%s,locked_until=%s WHERE id=%s", (
-                failures, now + 120 if failures >= 5 else 0, account["id"]))
-            db.commit()
-            raise HTTPException(401, "Mật khẩu xác thực không đúng")
-        execute(db, "UPDATE users SET failures=0 WHERE id=%s", (account["id"],))
+        _password_ok(db, payload.user_id, payload.password)
+        if payload.require_otp:
+            db.commit()  # giữ việc xóa lượt sai mật khẩu kể cả khi mã 2 lớp sai
+            execute(db, "START TRANSACTION")
+            check_totp(db, payload.user_id, payload.otp)
     return {"message": "Đã xác thực"}
 
 
@@ -365,6 +535,8 @@ def update_user(user_id: int, payload: UserUpdate, current: Admin):
                 "Nhân viên và trưởng phòng phải thuộc một phòng ban")
         execute(db, "UPDATE users SET role=%s,department_id=%s,active=%s WHERE id=%s", (
             role, department_id, int(active), user_id))
+        if fields.pop("reset_totp", False):
+            execute(db, "DELETE FROM user_totp WHERE user_id=%s", (user_id,))
         if fields:
             execute(db, "DELETE FROM sessions WHERE user_id=%s", (user_id,))
     return {"id": user_id, "active": active, "role": role, "department_id": department_id}

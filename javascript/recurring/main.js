@@ -15,6 +15,7 @@ import {
   allow,
   FINANCE_ROLES,
 } from '../common.js';
+import { insertNotification, flushDeliveries, defaultSenders, channelsReady, targetsFor, EMAIL_RE, CHAT_RE } from './channels.js';
 
 export function nextDate(value, period, anchor) {
   const current = new Date(value + 'T00:00:00Z');
@@ -121,15 +122,22 @@ async function reminders(pool) {
       }
     }
     for (const person of people) {
-      const row = await query(
-        pool,
-        'INSERT IGNORE INTO notifications(user_id,message,dedup_key,created_on) VALUES(?,?,?,?)',
-        [person.id, message, `subscription:${item.id}:${item.next_due}:${person.id}`, today()],
-      );
-      created += row.affectedRows;
+      const fresh = await insertNotification(query, pool, {
+        user_id: person.id,
+        message,
+        dedup_key: `subscription:${item.id}:${item.next_due}:${person.id}`,
+        created_on: today(),
+      });
+      created += fresh ? 1 : 0;
     }
   }
   return { created, requests };
+}
+// Mỗi vòng nhắc (30 giây) cũng gửi lại các lượt email/Telegram còn lỗi.
+async function remindAndDeliver(pool) {
+  const result = await reminders(pool);
+  const delivered = await flushDeliveries(query, pool).catch(() => ({ sent: 0, failed: 0 }));
+  return { ...result, delivered };
 }
 if (process.argv.includes('--self-test')) {
   const assert = (await import('node:assert/strict')).default;
@@ -217,17 +225,62 @@ if (process.argv.includes('--self-test')) {
     }
     if (route === '/reminders/check' && method === 'POST') {
       allow(user, FINANCE_ROLES);
-      return reminders(pool);
+      return remindAndDeliver(pool);
     }
-    if (route === '/internal/reminders/check' && method === 'POST') return reminders(pool);
+    if (route === '/internal/reminders/check' && method === 'POST') return remindAndDeliver(pool);
     if (route === '/internal/notifications' && method === 'POST') {
       fields(body, ['user_id', 'message', 'dedup_key']);
-      const row = await query(
+      const created = await insertNotification(query, pool, {
+        user_id: integer(body.user_id),
+        message: text(body.message, 500),
+        dedup_key: text(body.dedup_key, 160),
+        created_on: today(),
+      });
+      // Không chờ gửi xong: email/Telegram chậm không được làm chậm luồng duyệt đơn.
+      if (created) flushDeliveries(query, pool).catch(() => {});
+      return { status: 201, data: { created } };
+    }
+    if (route === '/notify-settings' && method === 'GET') {
+      const found = await query(pool, 'SELECT * FROM notify_settings WHERE user_id=?', [user.id]);
+      const setting = found[0] || { email: user.email, email_enabled: 0, telegram_chat_id: null };
+      return {
+        email: setting.email || user.email || '',
+        email_enabled: Boolean(setting.email_enabled),
+        telegram_chat_id: setting.telegram_chat_id || '',
+        ready: channelsReady(),
+        bot: process.env.TELEGRAM_BOT_USERNAME || '',
+      };
+    }
+    if (route === '/notify-settings' && method === 'PUT') {
+      fields(body, ['email', 'email_enabled', 'telegram_chat_id'], ['email_enabled']);
+      const email = String(body.email ?? '').trim();
+      const chat = String(body.telegram_chat_id ?? '').trim();
+      requireThat(typeof body.email_enabled === 'boolean', 'email_enabled phải là true/false');
+      requireThat(!email || EMAIL_RE.test(email), 'Email không hợp lệ');
+      requireThat(!body.email_enabled || email, 'Nhập email để bật thông báo qua email');
+      requireThat(!chat || CHAT_RE.test(chat), 'Mã chat Telegram chỉ gồm chữ số (có thể có dấu - ở đầu)');
+      await query(
         pool,
-        'INSERT IGNORE INTO notifications(user_id,message,dedup_key,created_on) VALUES(?,?,?,?)',
-        [integer(body.user_id), text(body.message, 500), text(body.dedup_key, 160), today()],
+        'INSERT INTO notify_settings(user_id,email,email_enabled,telegram_chat_id,updated_at) VALUES(?,?,?,?,NOW()) ' +
+          'ON DUPLICATE KEY UPDATE email=VALUES(email),email_enabled=VALUES(email_enabled),telegram_chat_id=VALUES(telegram_chat_id),updated_at=NOW()',
+        [user.id, email || null, body.email_enabled ? 1 : 0, chat || null],
       );
-      return { status: 201, data: { created: row.affectedRows > 0 } };
+      return { saved: true };
+    }
+    if (route === '/notify-settings/test' && method === 'POST') {
+      const found = await query(pool, 'SELECT * FROM notify_settings WHERE user_id=?', [user.id]);
+      const targets = targetsFor(found[0]);
+      requireThat(targets.length, 'Chưa có kênh nào sẵn sàng: lưu email/Telegram, và máy chủ cần cấu hình SMTP hoặc bot Telegram');
+      const results = {};
+      for (const [channel, target] of targets) {
+        try {
+          await defaultSenders[channel](target, 'Thông báo thử từ Finova: kênh này đã hoạt động.');
+          results[channel] = 'sent';
+        } catch (error) {
+          results[channel] = 'failed: ' + String(error.message || error).slice(0, 200);
+        }
+      }
+      return results;
     }
     if (route === '/notifications' && method === 'GET')
       return query(pool, 'SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 200', [

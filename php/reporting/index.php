@@ -58,7 +58,92 @@ function report_data(array $u, ?int $department, string $start, string $end): ar
     ];
 }
 
+// Các ngày đến hạn của một khoản định kỳ trong khoảng [từ next, đến end]; giữ đúng ngày neo cuối tháng như Recurring.
+function due_dates(string $next, string $period, int $anchor, string $end): array {
+    $dates = [];
+    $current = $next;
+    for ($i = 0; $current <= $end && $i < 400; $i++) {
+        $dates[] = $current;
+        $d = new DateTimeImmutable($current . ' 00:00:00', new DateTimeZone('UTC'));
+        if ($period === 'weekly') { $current = $d->modify('+7 days')->format('Y-m-d'); continue; }
+        $y = (int)$d->format('Y') + ($period === 'yearly' ? 1 : 0);
+        $m = (int)$d->format('n') + ($period === 'monthly' ? 1 : 0);
+        if ($m > 12) { $m = 1; $y++; }
+        $last = (int)(new DateTimeImmutable(sprintf('%04d-%02d-01', $y, $m)))->format('t');
+        $current = sprintf('%04d-%02d-%02d', $y, $m, min($anchor, $last));
+    }
+    return $dates;
+}
+
+// Dự báo dòng tiền: số dư các quỹ VND hôm nay, trừ các khoản sẽ chi (đơn đang chờ duyệt/chờ chi, chi phí định kỳ),
+// cộng thu bình quân 90 ngày qua nếu chọn. Chia theo tuần và cảnh báo ngày đầu tiên số dư âm.
+function forecast(array $u, int $days, bool $withIncome): array {
+    check(in_array($u['role'], FINANCE_ROLES, true), 'Chỉ bộ phận tài chính xem dự báo dòng tiền', 403);
+    $today = (new DateTimeImmutable('now', new DateTimeZone('Asia/Ho_Chi_Minh')))->format('Y-m-d');
+    $end = (new DateTimeImmutable($today))->modify("+$days days")->format('Y-m-d');
+    $balance = 0;
+    foreach (peer('ledger', 'GET', '/funds', $u['token']) as $f) if ($f['currency'] === 'VND' && $f['active']) $balance = sum_money($balance, $f['balance_minor']);
+    $flows = []; $failed = [];
+    try {
+        foreach (peer('planning', 'GET', '/requests/forecast', $u['token']) as $r) {
+            $on = max($r['expected_on'], $today);
+            if ($on <= $end) $flows[] = ['on' => $on, 'kind' => 'request', 'label' => 'DN-' . $r['id'], 'status' => $r['status'], 'amount_minor' => -(int)$r['amount_minor']];
+        }
+    } catch (ApiError $error) { $failed[] = 'planning'; }
+    $skipped = 0;
+    try {
+        foreach (peer('recurring', 'GET', '/subscriptions', $u['token']) as $s) {
+            if (!$s['active']) continue;
+            if ($s['currency'] !== 'VND') { $skipped++; continue; }
+            foreach (due_dates(max($s['next_due'], $today), $s['period'], (int)$s['anchor_day'], $end) as $on)
+                $flows[] = ['on' => $on, 'kind' => 'subscription', 'label' => $s['name'], 'status' => $s['period'], 'amount_minor' => -(int)$s['amount_minor']];
+        }
+    } catch (ApiError $error) { $failed[] = 'recurring'; }
+    $daily = 0;
+    if ($withIncome) {
+        $from = (new DateTimeImmutable($today))->modify('-90 days')->format('Y-m-d');
+        $income = 0;
+        foreach (ledger_records(null, $from, $today) as $item)
+            if ($item['currency'] === 'VND' && $item['kind'] === 'income') $income = sum_money($income, $item['amount_minor']);
+        $daily = intdiv(max(0, $income), 90);
+    }
+    usort($flows, fn($a, $b) => [$a['on'], $a['amount_minor']] <=> [$b['on'], $b['amount_minor']]);
+    $byDay = [];
+    foreach ($flows as $f) $byDay[$f['on']] = sum_money($byDay[$f['on']] ?? 0, $f['amount_minor']);
+    $buckets = []; $running = $balance; $lowest = ['on' => $today, 'balance_minor' => $balance]; $negative = null;
+    $day = new DateTimeImmutable($today);
+    for ($i = 0; $i <= $days; $i++) {
+        $on = $day->modify("+$i days")->format('Y-m-d');
+        $week = intdiv($i, 7);
+        $buckets[$week] ??= ['start' => $on, 'end' => $on, 'income_minor' => 0, 'expense_minor' => 0, 'closing_minor' => 0];
+        $in = $i > 0 ? $daily : 0;
+        $out = -min(0, $byDay[$on] ?? 0);
+        $running = sum_money($running, $in - $out);
+        $buckets[$week]['end'] = $on;
+        $buckets[$week]['income_minor'] = sum_money($buckets[$week]['income_minor'], $in);
+        $buckets[$week]['expense_minor'] = sum_money($buckets[$week]['expense_minor'], $out);
+        $buckets[$week]['closing_minor'] = $running;
+        if ($running < $lowest['balance_minor']) $lowest = ['on' => $on, 'balance_minor' => $running];
+        if ($running < 0 && $negative === null) $negative = $on;
+    }
+    $outTotal = 0;
+    foreach ($flows as $f) $outTotal = sum_money($outTotal, -$f['amount_minor']);
+    return [
+        'start' => $today, 'end' => $end, 'days' => $days, 'currency' => 'VND',
+        'opening_minor' => $balance, 'avg_daily_income_minor' => $daily, 'outflow_minor' => $outTotal,
+        'closing_minor' => $running, 'lowest' => $lowest, 'negative_on' => $negative,
+        'warning' => $negative === null ? null : 'Dự kiến quỹ âm từ ' . date('d/m/Y', strtotime($negative)) . ' nếu chi hết các khoản đã lên lịch',
+        'buckets' => array_values($buckets), 'items' => array_slice($flows, 0, 100),
+        'skipped_foreign' => $skipped, 'sources_failed' => $failed,
+    ];
+}
+
 serve('reporting', function(PDO $db, string $route, string $method, array $p, array $u): ?array {
+    if ($method === 'GET' && $route === '/forecast') {
+        $days = (int)($_GET['days'] ?? 30);
+        check(in_array($days, [30, 60, 90], true), 'Chọn dự báo 30, 60 hoặc 90 ngày');
+        return forecast($u, $days, ($_GET['income'] ?? '1') !== '0');
+    }
     // Ghi nhận lượt xem báo cáo là một thao tác riêng, không làm GET thay đổi dữ liệu.
     if ($method === 'POST' && $route === '/reports/requests') {
         $start = date_value($p['start'] ?? null); $end = date_value($p['end'] ?? null);

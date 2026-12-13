@@ -3,9 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test common.test.js planning/usage.test.js && node planning/main.js --self-test && node recurring/main.js --self-test"
+    "test": "node --test common.test.js planning/usage.test.js recurring/channels.test.js planning/extras.test.js && node planning/main.js --self-test && node recurring/main.js --self-test"
   },
   "dependencies": {
-    "mysql2": "^3.15.0"
+    "@anthropic-ai/sdk": "^1.20.0",
+    "mysql2": "^3.15.0",
+    "nodemailer": "^10.6.6"
   }
 }
