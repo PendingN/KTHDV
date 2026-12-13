@@ -101,6 +101,10 @@ services:
       <<: *backend-env
       SERVICE_NAME: planning
       HOST: 0.0.0.0
+      OTP_MIN_AMOUNT: "${OTP_MIN_AMOUNT:-50000000}"
+      INVOICE_AI: "${INVOICE_AI:-}"
+      INVOICE_AI_MODEL: "${INVOICE_AI_MODEL:-claude-opus-5-5}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
     ports:
       - "8003:8003"
     volumes:
@@ -126,6 +130,14 @@ services:
       <<: *backend-env
       SERVICE_NAME: recurring
       HOST: 0.0.0.0
+      PORTAL_URL: "${PORTAL_URL:-http://localhost:3000}"
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-587}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
+      SMTP_FROM: "${SMTP_FROM:-}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_BOT_USERNAME: "${TELEGRAM_BOT_USERNAME:-}"
     ports:
       - "8004:8004"
     volumes:
