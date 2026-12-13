@@ -762,8 +762,8 @@ def test_request_approval_payment_and_settlement(stack: _LiveStack, staff) -> No
         assert mine["department_id"] == kd and int(mine["totals"]["income_minor"]) == 0
         dash = client.get(f"{stack.urls['reporting']}/dashboard?{q}", headers=_auth(staff["director"])).json()
         assert dash["fund_total_minor"] > 0
-        csv = client.get(f"{stack.urls['reporting']}/reports.csv?{q}", headers=acc)
-        assert csv.status_code == 200 and "Phòng ban" in csv.text
+        cmp = client.get(f"{stack.urls['reporting']}/compare?{q}&previous_start=2026-01-01&previous_end=2026-01-31", headers=acc)
+        assert cmp.status_code == 200 and "by_department" in cmp.json()["current"]
 
 
 def test_director_step_reject_and_cancel(stack: _LiveStack, staff) -> None:
@@ -786,7 +786,8 @@ def test_director_step_reject_and_cancel(stack: _LiveStack, staff) -> None:
         assert client.post(f"{P}/requests/{oid}/reject", headers=mgr, json={"comment": "Ko", "password": "Passw0rd123!"}).status_code == 422
         rejected = client.post(f"{P}/requests/{oid}/reject", headers=mgr, json={"comment": "Chưa cần thiết trong quý này", "password": "Passw0rd123!"})
         assert rejected.json()["status"] == "rejected"
-        assert client.post(f"{P}/requests/{oid}/approve", headers=dr, json={"password": "Passw0rd123!"}).status_code == 403
+        late = client.post(f"{P}/requests/{oid}/approve", headers=dr, json={"password": "Passw0rd123!"})
+        assert late.status_code == 409 and "từ chối" in late.json()["detail"]  # báo rõ ai đã xử lý trước
 
         # Trưởng phòng tự xin thì giám đốc duyệt.
         own = client.post(f"{P}/requests", headers=mgr, json=_request_body(content="Mua bàn ghế phòng họp KD"))
@@ -818,6 +819,78 @@ def test_approval_rules_and_chief_accountant(stack: _LiveStack, staff) -> None:
         big = client.post(f"{P}/requests", headers=emp, json=_request_body(content="Mua máy chủ cho phòng KD", amount="60000000")).json()
         assert big["status"] == "pending_director" and big["need_chief"] == 1
         assert client.post(f"{P}/requests/{big['id']}/approve", headers=dr, json=pw).json()["status"] == "pending_chief"
+
+
+def test_many_users_queue_claims_bulk_and_conflicts(stack: _LiveStack, staff) -> None:
+    """Nhiều kế toán, nhiều nhân viên: nhận đơn, chi trùng, duyệt hàng loạt, tra cứu, đơn treo, phòng không có trưởng phòng."""
+    import concurrent.futures
+    P = stack.urls["planning"]
+    pw = {"password": "Passw0rd123!"}
+    acc2 = _ensure_staff(stack, f"acc2.{os.getpid()}@congty.test", "Ke Toan Hai", "accountant", "KT")
+    hcns = _ensure_staff(stack, f"hcns.{os.getpid()}@congty.test", "Nhan Vien HCNS", "employee", "HCNS")
+    with _client() as client:
+        emp, emp2, mgr, acc, dr = (_auth(staff[k]) for k in ("employee", "employee2", "manager", "accountant", "director"))
+        a2 = _auth(acc2)
+        # Duyệt hàng loạt: 3 đơn, nhập mật khẩu 1 lần.
+        ids = [client.post(f"{P}/requests", headers=e, json=_request_body(content=f"Mua văn phòng phẩm đợt {i}", amount=str(1000000 + i))).json()["id"]
+               for i, e in enumerate((emp, emp2, emp))]
+        assert client.post(f"{P}/requests/bulk", headers=mgr, json={"action": "approve", "ids": ids, "password": "sai"}).status_code == 422
+        bulk = client.post(f"{P}/requests/bulk", headers=mgr, json={"action": "approve", "ids": ids, **pw}).json()
+        assert [d["status"] for d in bulk["done"]] == ["approved"] * 3 and bulk["failed"] == []
+        again = client.post(f"{P}/requests/bulk", headers=mgr, json={"action": "approve", "ids": ids[:1], **pw}).json()
+        assert again["failed"] and "đã được" in again["failed"][0]["detail"]
+        # Nhận đơn: kế toán 2 không nhận chồng được, thấy ai đang xử lý.
+        assert client.post(f"{P}/requests/{ids[0]}/claim", headers=acc, json={}).status_code == 200
+        taken = client.post(f"{P}/requests/{ids[0]}/claim", headers=a2, json={})
+        assert taken.status_code == 409 and "Accountant" in taken.json()["detail"]
+        queue = {r["id"]: r for r in client.get(f"{P}/requests?scope=pay", headers=a2).json()}
+        assert queue[ids[0]]["assignee_name"] == "Accountant"
+        # Hai kế toán bấm chi cùng lúc: chỉ một phiếu chi, người sau được báo ai đã chi.
+        topup = client.post(f"{stack.urls['ledger']}/transactions", headers=acc, json={
+            "fund_id": _fund(client, stack, staff["accountant"], "cash")["id"], "category_id": _category(client, stack, staff["accountant"], "OTHER_INCOME"),
+            "kind": "income", "amount": "50000000", "occurred_on": _today_hcm().isoformat(), "note": "Nạp quỹ thử nghiệm"})
+        assert topup.status_code == 201, topup.text
+        cash = _fund(client, stack, staff["accountant"], "cash")
+        def pay(token):
+            with _client() as c:
+                return c.post(f"{P}/requests/{ids[1]}/pay", headers=_auth(token), json={"fund_id": cash["id"], **pw})
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(pay, [staff["accountant"], acc2]))
+        assert sorted(r.status_code for r in results) == [200, 409], [r.text for r in results]
+        assert "chi tiền" in next(r for r in results if r.status_code == 409).json()["detail"]
+        assert _fund(client, stack, staff["accountant"], "cash")["balance_minor"] == cash["balance_minor"] - 1000001
+        # Chi hàng loạt phần còn lại.
+        rest = client.post(f"{P}/requests/bulk", headers=a2, json={"action": "pay", "ids": [ids[0], ids[2]], "fund_id": cash["id"], **pw}).json()
+        assert len(rest["done"]) == 2
+        # Tra cứu có lọc + phân trang ở máy chủ.
+        found = client.get(f"{P}/requests?scope=all&page=1&size=2&q=văn phòng phẩm", headers=acc).json()
+        assert found["total"] >= 3 and len(found["items"]) == 2
+        assert client.get(f"{P}/requests?scope=all&page=1&q=DN-{ids[0]}", headers=acc).json()["items"][0]["id"] == ids[0]
+        only_kd = client.get(f"{P}/requests?scope=all&page=1&size=100&status=paid", headers=mgr).json()["items"]
+        assert only_kd and all(r["status"] == "paid" and r["department_id"] == _department_id(stack, "KD") for r in only_kd)
+        # Nhân viên thấy đơn đang chờ ai.
+        mine = client.get(f"{P}/requests?scope=mine", headers=emp).json()
+        assert any(r["waiting_on"] and r["waiting_on"]["role"].startswith("Người đề nghị") for r in mine if r["status"] == "paid")
+        # Phòng chưa có trưởng phòng: đơn chuyển thẳng giám đốc.
+        orphan = client.post(f"{P}/requests", headers=_auth(hcns), json=_request_body(content="Mua giấy in phòng HCNS", amount="500000")).json()
+        assert orphan["status"] == "pending_director" and orphan["approver_level"] == "director"
+        # Đơn trùng được cảnh báo cho người duyệt.
+        dup = client.post(f"{P}/requests", headers=emp, json=_request_body(content="Mua văn phòng phẩm đợt 0", amount="1000000")).json()
+        checks = client.get(f"{P}/requests/{dup['id']}", headers=mgr).json()["checks"]
+        assert any(c["label"] == "Đơn tương tự" for c in checks)
+        # Đơn treo: nhắc người duyệt (đẩy lùi thời gian để giả lập 3 ngày).
+        conn = _mysql_connect(stack.db_cfg, f"{stack.db_prefix}planning")
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE requests SET updated_at=NOW() - INTERVAL 3 DAY WHERE id=%s", (dup["id"],))
+            conn.commit()
+        finally:
+            conn.close()
+        assert dup["id"] in [r["id"] for r in client.get(f"{P}/requests?scope=approve", headers=dr).json()]  # giám đốc thấy để duyệt thay
+        remind = client.post(f"{P}/internal/requests/remind", headers={"X-Service-Key": stack.internal_key})
+        assert remind.status_code == 200 and remind.json()["reminded"] >= 1
+        notes = client.get(f"{stack.urls['recurring']}/notifications", headers=mgr).json()
+        assert any(n["message"].startswith(f"Nhắc: DN-{dup['id']}") for n in notes)
 
 
 def test_recurring_company_costs(stack: _LiveStack, staff) -> None:
@@ -946,3 +1019,56 @@ def test_third_party_fx_provider_failure_mapping(stack: _LiveStack) -> None:
             stack.mock_fx.start()
 
 
+
+
+def test_reports_budget_warning_export_and_usd(stack: _LiveStack, staff) -> None:
+    """Thay tính năng cũ: đơn công tác bằng USD (FX), cảnh báo ngân sách sắp vượt, xuất danh sách đơn, so sánh tháng."""
+    P = stack.urls["planning"]
+    pw = {"password": "Passw0rd123!"}
+    hcns = _ensure_staff(stack, f"hcns2.{os.getpid()}@congty.test", "Nhan Vien HCNS Hai", "employee", "HCNS")
+    with _client() as client:
+        emp, mgr, acc, chief, admin = (_auth(staff[k]) for k in ("employee", "manager", "accountant", "chief", "admin"))
+        h = _auth(hcns)
+        rate = client.post(f"{stack.urls['fx']}/rates", headers={**admin, "Idempotency-Key": f"usd-{os.getpid()}"},
+                           json={"base": "USD", "quote": "VND", "rate": "25000", "effective_on": _today_hcm().isoformat(), "source": "Kiểm thử"})
+        assert rate.status_code in (200, 201), rate.text
+        usd = client.post(f"{P}/requests", headers=emp, json=_request_body(kind="travel", content="Công tác Singapore hội chợ", amount="100.50", currency="USD"))
+        assert usd.status_code == 201, usd.text
+        body = usd.json()
+        from decimal import Decimal, ROUND_HALF_UP
+        expected = (Decimal("100.50") * Decimal(str(body["fx_rate"]))).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        assert int(body["amount_minor"]) == int(expected) and body["fx_currency"] == "USD" and int(body["fx_amount_minor"]) == 10050
+        assert client.post(f"{P}/requests", headers=emp, json=_request_body(amount="10", currency="EUR")).status_code == 422
+        # Ngân sách mua sắm phòng HCNS: đơn đang chờ cũng được tính, chạm ngưỡng thì cảnh báo, vượt thì báo "sẽ vượt".
+        dept = _department_id(stack, "HCNS")
+        purchase = _category(client, stack, staff["accountant"], "PURCHASE")
+        today = _today_hcm()
+        made = client.post(f"{P}/budgets", headers=acc, json={"name": "Mua sắm HCNS kiểm thử", "department_id": dept, "category_id": purchase,
+                                                             "limit_amount": "10000000", "start_on": today.isoformat(), "end_on": (today + timedelta(days=30)).isoformat(), "threshold": 80})
+        assert made.status_code == 201, made.text
+        status = lambda: {b["id"]: b for b in client.get(f"{P}/budgets/status", headers=acc).json()}[made.json()["id"]]
+        base = status()  # các bài thử khác có thể đã để lại đơn mua sắm đang chờ của phòng HCNS
+        room = 10000000 - base["projected_minor"]
+        assert base["level"] == "ok" and room > 2000000
+        first = client.post(f"{P}/requests", headers=h, json=_request_body(content="Mua bàn ghế phòng họp", amount=str(room - 1000000)))
+        assert first.status_code == 201, first.text
+        b = status()
+        assert b["level"] == "near" and b["pending_count"] == base["pending_count"] + 1 and b["remaining_minor"] == 1000000
+        assert client.post(f"{P}/requests", headers=h, json=_request_body(content="Mua tủ hồ sơ", amount="2000000")).status_code == 201
+        b = status()
+        assert b["level"] == "over" and b["remaining_minor"] == -1000000
+        notes = client.get(f"{stack.urls['recurring']}/notifications", headers=chief).json()
+        assert any("VƯỢT" in n["message"] and "Mua sắm HCNS" in n["message"] for n in notes)
+        assert client.get(f"{P}/budgets/status", headers=emp).status_code == 403
+        # Xuất danh sách đơn: kế toán xem tất cả, trưởng phòng chỉ phòng mình, nhân viên không được.
+        exp = client.get(f"{P}/requests/export", params={"department_id": dept}, headers=acc)
+        assert exp.status_code == 200 and exp.json()["total"] >= 2
+        mine = client.get(f"{P}/requests/export", headers=mgr).json()
+        assert all(r["department_id"] == _department_id(stack, "KD") for r in mine["items"])
+        paid = client.get(f"{P}/requests/export", params={"status": "paid,settled", "paid_from": "2000-01-01"}, headers=acc).json()
+        assert all(r["paid_by"] for r in paid["items"])
+        assert client.get(f"{P}/requests/export", headers=emp).status_code == 403
+        # Phần cũ đã thay: CSV và gợi ý khoản chi lặp lại không còn.
+        q = f"start={today.isoformat()}&end={today.isoformat()}"
+        assert client.get(f"{stack.urls['reporting']}/reports.csv?{q}", headers=acc).status_code == 404
+        assert client.get(f"{stack.urls['recurring']}/suggestions", headers=acc).status_code == 404

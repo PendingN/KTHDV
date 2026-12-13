@@ -182,7 +182,7 @@ function peer(string $name, string $method, string $path, ?string $token = null,
     return $result;
 }
 
-const FINANCE_ROLES = ['accountant', 'director', 'admin'];
+const FINANCE_ROLES = ['accountant', 'chief', 'director', 'admin']; // chief: kế toán trưởng
 
 // Đọc phiếu thu/chi từ Ledger; $department = null nghĩa là toàn công ty.
 function ledger_records(?int $department, string $start, string $end): array {
@@ -549,14 +549,6 @@ function serve(string $name, callable $handler): void {
             readfile($root . '/giao_dien/admin.html');
             return;
         }
-        if ($method === 'GET' && $route === '/app') {
-            if (!headers_sent()) {
-                header('X-Request-ID: ' . request_id());
-                header('Content-Type: text/html; charset=utf-8');
-            }
-            readfile($root . '/giao_dien/user.html');
-            return;
-        }
         if ($method === 'GET' && $route === '/docs') {
             if (!headers_sent()) {
                 cors_headers();
@@ -658,15 +650,7 @@ function serve(string $name, callable $handler): void {
         }
         $result = $handler($db, $route, $method, $body, $user);
         check($result !== null, 'Không tìm thấy API', 404);
-        if (array_key_exists('_csv', $result)) {
-            if (!headers_sent()) {
-                cors_headers();
-                header('X-Request-ID: ' . request_id());
-                header('Content-Type: text/csv; charset=utf-8');
-                header('Content-Disposition: attachment; filename="report.csv"');
-            }
-            echo $result['_csv'];
-        } elseif (array_key_exists('data', $result) && is_int($result['status'] ?? null)) {
+        if (array_key_exists('data', $result) && is_int($result['status'] ?? null)) {
             send($result['data'], $result['status']);
         } else {
             send($result, 200);

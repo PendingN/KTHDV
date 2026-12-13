@@ -3,7 +3,6 @@ import {
   query,
   transaction,
   owned,
-  records,
   money,
   text,
   date,
@@ -246,37 +245,4 @@ if (process.argv.includes('--self-test')) {
         await query(db, 'UPDATE notifications SET is_read=1 WHERE id=?', [id]);
         return { id, is_read: true };
       });
-    if (route === '/suggestions' && method === 'GET') {
-      allow(user, FINANCE_ROLES);
-      const first = new Date(today() + 'T00:00:00Z');
-      first.setUTCDate(first.getUTCDate() - 180);
-      const items = await records(null, first.toISOString().slice(0, 10), today());
-      const reversed = new Set(items.filter((t) => t.reversal_of).map((t) => t.reversal_of)),
-        groups = new Map();
-      for (const t of items)
-        if (t.kind === 'expense' && !t.reversal_of && !reversed.has(t.id) && t.note) {
-          const key = JSON.stringify([t.note.toLowerCase(), t.amount_minor, t.currency]);
-          if (!groups.has(key)) groups.set(key, []);
-          groups.get(key).push(t.occurred_on);
-        }
-      const result = [];
-      // shortcut: chỉ nhận nhịp tháng qua tên và số tiền; mở rộng khi cần nhận chu kỳ khác.
-      for (const [key, dates] of groups) {
-        dates.sort();
-        const gaps = dates
-          .slice(1)
-          .map((d, i) => (Date.parse(d) - Date.parse(dates[i])) / 86400000);
-        if (dates.length >= 3 && gaps.every((d) => d >= 26 && d <= 35)) {
-          const [name, amount_minor, currency] = JSON.parse(key);
-          result.push({
-            name,
-            amount_minor,
-            currency,
-            occurrences: dates.length,
-            period: 'monthly',
-          });
-        }
-      }
-      return result;
-    }
   });

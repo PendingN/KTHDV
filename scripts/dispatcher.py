@@ -39,12 +39,15 @@ def dispatch_once(
     ledger_url: str,
     recurring_url: str,
     internal_key: str,
+    planning_url: str | None = None,
 ) -> dict[str, dict | None]:
-    """Gọi một lượt /internal/dispatch trên Ledger và /internal/reminders/check trên Recurring."""
-    targets = (
+    """Một lượt: sự kiện Ledger, lịch nhắc Recurring và (nếu có) nhắc đơn bị treo ở Planning."""
+    targets = [
         ("ledger", f"{ledger_url.rstrip('/')}/internal/dispatch"),
         ("recurring", f"{recurring_url.rstrip('/')}/internal/reminders/check"),
-    )
+    ]
+    if planning_url:
+        targets.append(("planning", f"{planning_url.rstrip('/')}/internal/requests/remind"))
     results: dict[str, dict | None] = {}
     for name, url in targets:
         headers = {
@@ -73,6 +76,7 @@ def main() -> None:
 
     ledger_url = os.getenv("LEDGER_URL", "http://127.0.0.1:8002").rstrip("/")
     recurring_url = os.getenv("RECURRING_URL", "http://127.0.0.1:8004").rstrip("/")
+    planning_url = os.getenv("PLANNING_URL", "http://127.0.0.1:8003").rstrip("/")
     internal_key = _resolve_internal_key()
     interval = _dispatch_interval()
 
@@ -88,7 +92,7 @@ def main() -> None:
 
     with httpx.Client(timeout=15, trust_env=False) as client:
         while running:
-            dispatch_once(client, ledger_url, recurring_url, internal_key)
+            dispatch_once(client, ledger_url, recurring_url, internal_key, planning_url)
             if args.once:
                 break
             deadline = time.monotonic() + interval

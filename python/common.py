@@ -40,7 +40,7 @@ CORS_ORIGIN_REGEX = os.getenv("CORS_ORIGIN_REGEX", r"^http://(127\.0\.0\.1|local
 # Vai trò trong công ty: nhân viên, trưởng phòng, kế toán, giám đốc và quản trị hệ thống.
 ROLES = ("employee", "manager", "accountant", "director", "admin")
 Role = Literal["employee", "manager", "accountant", "chief", "director", "admin"]  # chief: kế toán trưởng
-FINANCE_ROLES = ("accountant", "director", "admin")
+FINANCE_ROLES = ("accountant", "chief", "director", "admin")  # chief: kế toán trưởng
 
 _pwd_hasher = PasswordHash.recommended()
 _request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
@@ -450,7 +450,7 @@ def service(name: str, schema: str, tables: dict[str, str], actions: list[dict])
     app = FastAPI(title=f"{name.title()} Service", version="0.1.0", lifespan=lifespan)
     app.state.name = name
     app.state.schema = schema
-    # Trang người dùng (/app) chạy ở cổng khác với API nên cần CORS cho localhost.
+    # Cổng giao diện (3000) và trang quản trị chạy ở cổng khác với API nên cần CORS cho localhost.
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=os.getenv("CORS_ORIGIN_REGEX", CORS_ORIGIN_REGEX),
@@ -498,10 +498,6 @@ def service(name: str, schema: str, tables: dict[str, str], actions: list[dict])
     @app.get("/admin", response_class=HTMLResponse)
     def page():
         return (ROOT / "giao_dien" / "admin.html").read_text(encoding="utf-8")
-
-    @app.get("/app", response_class=HTMLResponse)
-    def user_page():
-        return (ROOT / "giao_dien" / "user.html").read_text(encoding="utf-8")
 
     def console_user(current: User):
         # Trang quản trị chỉ dành cho admin hệ thống; kế toán làm việc ở cổng giao diện (3000).
