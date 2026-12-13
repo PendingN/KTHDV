@@ -402,16 +402,52 @@ def user(
         result["jti"] = jti
         return result
 
+    # JWT chỉ chứng minh token do Identity ký; phiên còn hiệu lực và vai trò hiện tại phải hỏi Identity,
+    # để đăng xuất, khóa tài khoản hoặc đổi vai trò có hiệu lực ngay thay vì chờ token hết hạn.
+    jti = claims.get("jti")
+    if not isinstance(jti, str) or not jti:
+        raise HTTPException(401, "Phiên đã hết hạn hoặc token không hợp lệ", headers={"WWW-Authenticate": "Bearer"})
+    fresh = session_user(jti)
+    require(fresh["id"] == user_id, "Phiên đã hết hạn hoặc token không hợp lệ", 401)
     return {
         "id": user_id,
-        "email": email,
-        "name": str(claims.get("name") or ""),
-        "role": role,
+        "email": fresh["email"],
+        "name": str(fresh.get("name") or ""),
+        "role": fresh["role"],
         "active": 1,
-        "department_id": department_id,
+        "department_id": fresh.get("department_id"),
         "token": token,
-        "jti": str(claims.get("jti") or ""),
+        "jti": jti,
     }
+
+
+SESSION_CACHE_SECONDS = 10
+_session_cache: dict[str, tuple[float, dict]] = {}
+
+
+def session_user(jti: str) -> dict:
+    """Hỏi Identity phiên còn hiệu lực không; nhớ kết quả vài giây để không gọi Identity ở mọi request."""
+    now = time.monotonic()
+    cached = _session_cache.get(jti)
+    if cached and cached[0] > now:
+        return cached[1]
+    url = os.getenv("IDENTITY_URL", f"http://127.0.0.1:{PORT_BASE}").rstrip("/")
+    try:
+        with httpx.Client(timeout=5, trust_env=False) as client:
+            response = client.post(url + "/internal/sessions/check", json={"jti": jti},
+                                   headers={"X-Service-Key": os.getenv("INTERNAL_KEY", "")})
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, "Service identity không kết nối được") from exc
+    if response.status_code == 401:
+        _session_cache.pop(jti, None)
+        raise HTTPException(401, "Phiên đã hết hạn hoặc tài khoản bị khóa", headers={"WWW-Authenticate": "Bearer"})
+    if response.is_error:
+        raise HTTPException(503, "Chưa kiểm tra được phiên đăng nhập")
+    found = response.json()
+    if len(_session_cache) > 5000:
+        _session_cache.clear()
+    _session_cache[jti] = (now + SESSION_CACHE_SECONDS, found)
+    return found
 
 
 User = Annotated[dict, Depends(user)]

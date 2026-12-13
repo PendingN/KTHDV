@@ -61,9 +61,12 @@ async function proxy(request, response, service, route, search) {
     ]) {
       if (request.headers[name]) headers[name] = request.headers[name];
     }
-    // Ghi lại IP thật của người dùng để service lưu vào nhật ký xác thực.
-    const remote = (request.socket.remoteAddress || "").replace(/^::ffff:/, "");
-    headers["x-forwarded-for"] = request.headers["x-forwarded-for"] ? `${request.headers["x-forwarded-for"]}, ${remote}` : remote;
+    // Ghi lại IP thật của người dùng để service lưu vào nhật ký xác thực. Không chuyển tiếp X-Forwarded-For
+    // do trình duyệt gửi (giả được); service chỉ tin X-Client-IP khi có khóa nội bộ của proxy đi kèm.
+    if (process.env.INTERNAL_KEY) {
+      headers["x-client-ip"] = (request.socket.remoteAddress || "").replace(/^::ffff:/, "");
+      headers["x-proxy-key"] = process.env.INTERNAL_KEY;
+    }
     const result = await fetch(`${upstreamBase}${route}${search}`, {
       method: request.method,
       headers,

@@ -212,8 +212,8 @@ def _department_exists(db, department_id):
 
 
 @app.post("/users", status_code=201, response_model=UserCreatedOut)
-def register(payload: Register):
-    """Nhân viên tự đăng ký; tài khoản mới luôn có vai trò nhân viên, admin phân quyền sau."""
+def register(payload: Register, current: Admin):
+    """Chỉ admin cấp tài khoản; tài khoản mới luôn có vai trò nhân viên, admin phân quyền sau."""
     email = str(payload.email).lower()
     seed_departments()
     with database("identity") as db:
@@ -299,6 +299,27 @@ def logout(current: User):
         execute(db, "DELETE FROM sessions WHERE token_hash=%s", (
             hashlib.sha256(current["jti"].encode()).hexdigest(),))
     return {"message": "Đã đăng xuất"}
+
+
+class SessionCheck(Model):
+    jti: Annotated[str, Field(min_length=1, max_length=64)]
+
+
+@app.post("/internal/sessions/check", response_model=ContactOut)
+def check_session(payload: SessionCheck, access: Internal):
+    """Các service khác hỏi phiên còn hiệu lực không và lấy vai trò, phòng ban hiện tại của tài khoản.
+
+    Nhờ vậy đăng xuất, khóa tài khoản hay đổi vai trò có hiệu lực ngay ở mọi service, không chờ JWT hết hạn.
+    """
+    with database("identity") as db:
+        found = execute(
+            db,
+            "SELECT u.id,u.name,u.email,u.role,u.department_id FROM sessions s JOIN users u ON u.id=s.user_id "
+            "WHERE s.token_hash=%s AND s.expires_at>%s AND u.active=1",
+            (hashlib.sha256(payload.jti.encode()).hexdigest(), time.time()),
+        ).fetchone()
+    require(found is not None, "Phiên đã hết hạn hoặc tài khoản bị khóa", 401)
+    return found
 
 
 class VerifyPassword(Model):

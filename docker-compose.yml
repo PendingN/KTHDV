@@ -223,6 +223,7 @@ services:
     environment:
       <<: *service-urls
       HOST: 0.0.0.0
+      INTERNAL_KEY: "${INTERNAL_KEY:-kthdv-dev-internal-key-change-me}"
       ADMIN_PORT: "8090"
     ports:
       - "${ADMIN_PORT:-8090}:8090"
@@ -249,6 +250,7 @@ services:
     environment:
       <<: *service-urls
       HOST: 0.0.0.0
+      INTERNAL_KEY: "${INTERNAL_KEY:-kthdv-dev-internal-key-change-me}"
       FRONTEND_PORT: "3000"
     ports:
       - "${FRONTEND_PORT:-3000}:3000"

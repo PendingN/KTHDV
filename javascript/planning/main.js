@@ -146,13 +146,15 @@ export function nextStatus(request) {
 }
 // Ai được duyệt/từ chối ở bước hiện tại.
 export function canApprove(request, user) {
-  if (request.requester_id === user.id) return false;
+  if (isRequester(request, user)) return false;
   if (request.status === 'pending_manager')
     return (user.role === 'manager' && user.department_id === request.department_id) || user.role === 'director' || user.role === 'admin';
   if (request.status === 'pending_director') return user.role === 'director' || user.role === 'admin';
   if (request.status === 'pending_chief') return user.role === 'chief' || user.role === 'admin';
   return false;
 }
+// Tách nhiệm vụ: người gửi đơn không tự duyệt, tự chi hay tự quyết toán đơn của mình (đơn hệ thống có id 0).
+export const isRequester = (request, user) => Boolean(user.id) && Number(request.requester_id) === Number(user.id);
 // Người gửi hủy đơn của mình; đơn hệ thống tự tạo thì kế toán (hoặc admin) hủy được.
 export function canCancel(request, user) {
   if (!['pending_manager', 'pending_director', 'pending_chief', 'approved'].includes(request.status)) return false;
@@ -516,8 +518,9 @@ function searchWhere(user, params) {
 }
 async function searchRequests(pool, user, params) {
   const { where, args } = searchWhere(user, params);
-  const size = Math.min(100, Math.max(1, Number(params.get('size')) || 20));
-  const page = Math.max(1, Number(params.get('page')) || 1);
+  // Số nguyên trong giới hạn an toàn: số quá lớn (vd. 1e20) thành "1e+21" làm hỏng câu SQL.
+  const size = Math.min(100, Math.max(1, Math.trunc(Number(params.get('size'))) || 20));
+  const page = Math.min(1000000, Math.max(1, Math.trunc(Number(params.get('page'))) || 1));
   const sql = where.length ? ' WHERE ' + where.join(' AND ') : '';
   const total = Number((await query(pool, 'SELECT COUNT(*) AS n FROM requests r' + sql, args))[0].n);
   const items = await query(pool, SELECT_REQUEST + sql + ` ORDER BY r.id DESC LIMIT ${size} OFFSET ${(page - 1) * size}`, args);
@@ -934,6 +937,7 @@ async function act(pool, user, id, action, body, client, image) {
         await log(db, 'cancel', comment(body));
       } else if (action === 'pay') {
         allow(user, ['accountant', 'admin'], 'Chỉ kế toán được chi tiền');
+        requireThat(!isRequester(r, user), 'Không được tự chi tiền cho đề nghị của chính mình, nhờ kế toán khác chi', 403);
         if (['paid', 'settled', 'cancelled'].includes(r.status)) requireThat(false, await handledBy(db, r), 409);
         requireThat(r.status === 'approved', 'Đề nghị chưa được duyệt đầy đủ', 409);
         const fund = integer(body.fund_id);
@@ -961,6 +965,7 @@ async function act(pool, user, id, action, body, client, image) {
         await log(db, 'pay', `Phiếu chi #${result.id}`);
       } else {
         allow(user, ['accountant', 'admin'], 'Chỉ kế toán quyết toán');
+        requireThat(!isRequester(r, user), 'Không được tự quyết toán đề nghị của chính mình, nhờ kế toán khác', 403);
         if (r.status === 'settled') requireThat(false, await handledBy(db, r), 409);
         requireThat(r.status === 'paid', 'Đề nghị chưa được chi tiền', 409);
         const actual = money(body.actual_amount, 'VND');
@@ -1021,6 +1026,9 @@ if (process.argv.includes('--self-test')) {
   assert.equal(canCancel(auto, { id: 9, role: 'accountant' }), true);
   assert.equal(canCancel(auto, { id: 9, role: 'employee' }), false);
   assert.equal(canApprove(auto, { id: 5, role: 'manager', department_id: 2 }), true);
+  assert.equal(isRequester({ requester_id: '7' }, { id: 7 }), true);
+  assert.equal(isRequester({ requester_id: 0 }, { id: 0, role: 'system' }), false);
+  assert.equal(isRequester({ requester_id: 7 }, { id: 8 }), false);
   const a = autoValues({ source_key: 'sub:1:2027-01-05', subscription_id: 1, due_on: '2027-01-05', name: 'Thuê VP', amount: '35000000', department_id: 2, reason: 'Định kỳ' });
   assert.equal(a.amount, 35000000);
   assert.throws(() => autoValues({ source_key: 'x', subscription_id: 1, due_on: '2027-02-30', name: 'a', amount: '1', department_id: 2, reason: 'r' }));

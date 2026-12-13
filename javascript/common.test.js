@@ -5,6 +5,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { test } from 'node:test';
 import {
   buildOpenApi,
+  clientIp,
   currency,
   date,
   fields,
@@ -13,6 +14,7 @@ import {
   peer,
   requestContext,
   root,
+  sessionUser,
   text,
   transaction,
   verifyJwt,
@@ -225,4 +227,33 @@ test('failed work or commit rolls back and releases the connection', async () =>
     );
     assert.deepEqual(calls.slice(-2), ['rollback', 'release']);
   }
+});
+
+test('clientIp ignores browser-supplied forwarding headers unless the portal proxy signs them', () => {
+  const key = 'proxy-secret';
+  assert.equal(clientIp('::ffff:192.168.1.5', { 'x-forwarded-for': '8.8.8.8' }, key), '192.168.1.5');
+  assert.equal(clientIp('127.0.0.1', { 'x-client-ip': '9.9.9.9' }, key), '127.0.0.1');
+  assert.equal(clientIp('127.0.0.1', { 'x-client-ip': '9.9.9.9', 'x-proxy-key': 'wrong-secret' }, key), '127.0.0.1');
+  assert.equal(clientIp('127.0.0.1', { 'x-client-ip': '10.1.2.3', 'x-proxy-key': key }, key), '10.1.2.3');
+  assert.equal(clientIp('127.0.0.1', { 'x-client-ip': '10.1.2.3', 'x-proxy-key': '' }, ''), '127.0.0.1');
+});
+
+test('sessionUser takes role and department from Identity and rejects revoked or foreign sessions', async () => {
+  const tokenFor = (jti) => `h.${Buffer.from(JSON.stringify({ jti })).toString('base64url')}.s`;
+  const jwtUser = { id: 7, email: 'a@b.c', name: 'A', role: 'accountant', department_id: 2 };
+  const fresh = await sessionUser({ ...jwtUser, token: tokenFor('s-1') }, async () => ({ id: 7, email: 'a@b.c', name: 'A', role: 'employee', department_id: 3 }));
+  assert.equal(fresh.role, 'employee');
+  assert.equal(fresh.department_id, 3);
+  let calls = 0;
+  const count = async () => { calls++; return { id: 7, email: 'a@b.c', name: 'A', role: 'employee', department_id: null }; };
+  await sessionUser({ ...jwtUser, token: tokenFor('s-2') }, count);
+  await sessionUser({ ...jwtUser, token: tokenFor('s-2') }, count);
+  assert.equal(calls, 1, 'phiên vừa kiểm tra được nhớ trong thời gian ngắn');
+  const revoked = async () => { throw Object.assign(new Error('x'), { status: 401 }); };
+  await assert.rejects(sessionUser({ ...jwtUser, token: tokenFor('s-3') }, revoked), (e) => e.status === 401);
+  const down = async () => { throw Object.assign(new Error('x'), { status: 503 }); };
+  await assert.rejects(sessionUser({ ...jwtUser, token: tokenFor('s-4') }, down), (e) => e.status === 503);
+  const other = async () => ({ id: 8, email: 'x@y.z', role: 'admin' });
+  await assert.rejects(sessionUser({ ...jwtUser, token: tokenFor('s-5') }, other), (e) => e.status === 401);
+  await assert.rejects(sessionUser({ ...jwtUser, token: tokenFor('') }, count), (e) => e.status === 401);
 });
