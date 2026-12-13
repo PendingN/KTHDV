@@ -13,6 +13,7 @@ from fastapi import Header, Query
 from pydantic import Field
 
 from ..common import (
+    FINANCE_ROLES,
     Accountant,
     Finance,
     Internal,
@@ -81,6 +82,8 @@ CREATE TABLE IF NOT EXISTS pending_events (
 ])
 
 FUND_KINDS = ("cash", "bank", "welfare", "reserve", "other")
+# Bộ phận tài chính (kế toán, kế toán trưởng, giám đốc, admin) xem số dư và sổ quỹ; chỉ kế toán ghi sổ.
+BOOK_READERS = FINANCE_ROLES
 DEFAULT_FUNDS = (
     ("Quỹ tiền mặt", "cash", "Tiền mặt tại két công ty"),
     ("Tài khoản ngân hàng", "bank", "Tài khoản thanh toán chính"),
@@ -252,7 +255,7 @@ def funds(current: User):
         seed_defaults(db, current["id"])
         result = rows(db, "SELECT f.*,COALESCE(SUM(e.delta_minor),0) AS balance_minor "
                       "FROM funds f LEFT JOIN entries e ON e.fund_id=f.id GROUP BY f.id ORDER BY f.id")
-    if current["role"] not in ("accountant", "director", "admin"):
+    if current["role"] not in BOOK_READERS:
         for item in result:
             item["balance_minor"] = 0
     return result
@@ -341,17 +344,24 @@ def create_transaction(payload: Transaction, current: Accountant,
         return insert_transaction(db, current["id"], payload, idempotency_key, digest)
 
 
-def reverse_in_db(db, transaction_id, current_id):
+def reverse_in_db(db, transaction_id, current_id, check_balance=True):
     original = locked(db, "transactions", transaction_id, "phiếu")
     require(original["kind"] in ("income", "expense") and original["reversal_of"] is None,
             "Chỉ hủy phiếu thu/chi gốc")
     require(not execute(db, "SELECT id FROM transactions WHERE reversal_of=%s", (transaction_id,)).fetchone(),
             "Phiếu đã được hủy hoặc điều chỉnh", 409)
+    # Đảo phiếu thu là rút tiền khỏi quỹ: khóa quỹ và kiểm tra số dư như khi chi, không để quỹ âm.
+    entries = execute(db, "SELECT * FROM entries WHERE transaction_id=%s", (transaction_id,)).fetchall()
+    for entry in entries if check_balance else ():
+        if entry["delta_minor"] > 0:
+            fund = locked(db, "funds", entry["fund_id"], "quỹ")
+            require(fund_balance(db, fund["id"]) >= entry["delta_minor"],
+                    f"Số dư {fund['name']} không đủ để hủy phiếu thu #{transaction_id}", 409)
     cursor = execute(db, "INSERT INTO transactions(created_by,fund_id,category_id,department_id,kind,amount_minor,currency,occurred_on,note,reference,reversal_of) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", (
         current_id, original["fund_id"], original["category_id"], original["department_id"], original["kind"],
         -original["amount_minor"], original["currency"], original["occurred_on"], f"Đảo phiếu #{transaction_id}",
         original["reference"], transaction_id))
-    for entry in execute(db, "SELECT * FROM entries WHERE transaction_id=%s", (transaction_id,)).fetchall():
+    for entry in entries:
         execute(db, "INSERT INTO entries(transaction_id,fund_id,delta_minor) VALUES(%s,%s,%s)", (
             cursor.lastrowid, entry["fund_id"], -entry["delta_minor"]))
     if original["department_id"] is not None:
@@ -379,18 +389,27 @@ def adjust(transaction_id: int, payload: Transaction, current: Accountant,
                 reversal = execute(db, "SELECT id FROM transactions WHERE reversal_of=%s", (transaction_id,)).fetchone()
                 return {"reversal_id": reversal["id"], "replacement": {
                     "id": previous["id"], "amount_minor": previous["amount_minor"], "currency": previous["currency"]}}
-        reversal_id = reverse_in_db(db, transaction_id, current["id"])
-        return {"reversal_id": reversal_id,
-                "replacement": insert_transaction(db, current["id"], payload, idempotency_key, digest)}
+        # Đảo phiếu cũ rồi ghi phiếu mới trong cùng transaction: chỉ cần số dư cuối cùng không âm
+        # (vd. sửa phiếu thu 100 triệu thành 90 triệu khi quỹ còn 50 triệu vẫn hợp lệ).
+        original_fund = locked(db, "transactions", transaction_id, "phiếu")["fund_id"]
+        locked(db, "funds", original_fund, "quỹ")
+        reversal_id = reverse_in_db(db, transaction_id, current["id"], check_balance=False)
+        replacement = insert_transaction(db, current["id"], payload, idempotency_key, digest)
+        for fund_id in {original_fund, payload.fund_id}:
+            fund = locked(db, "funds", fund_id, "quỹ")
+            require(fund_balance(db, fund_id) >= 0, f"Số dư {fund['name']} không đủ để điều chỉnh phiếu", 409)
+        return {"reversal_id": reversal_id, "replacement": replacement}
 
 
 @app.post("/transfers", status_code=201, response_model=TransferOut)
 def transfer(payload: Transfer, current: Accountant):
     with database("ledger") as db:
         execute(db, "START TRANSACTION")
-        source = locked(db, "funds", payload.from_fund, "quỹ nguồn")
-        target = locked(db, "funds", payload.to_fund, "quỹ đích")
-        require(source["id"] != target["id"], "Hai quỹ phải khác nhau")
+        require(payload.from_fund != payload.to_fund, "Hai quỹ phải khác nhau")
+        # Khóa hai quỹ theo thứ tự id: hai lệnh điều chuyển ngược chiều chạy cùng lúc không khóa chéo nhau (deadlock).
+        first, second = sorted((payload.from_fund, payload.to_fund))
+        found = {first: locked(db, "funds", first, "quỹ"), second: locked(db, "funds", second, "quỹ")}
+        source, target = found[payload.from_fund], found[payload.to_fund]
         require(source["active"] and target["active"], "Quỹ đã ngừng dùng")
         require(source["currency"] == target["currency"], "Hai quỹ phải cùng tiền tệ")
         amount = money(payload.amount, source["currency"])
@@ -427,7 +446,7 @@ def transactions(current: User, start: date = date(2000, 1, 1), end: date = date
         department_id = current["department_id"]
         require(department_id is not None, "Tài khoản chưa thuộc phòng ban", 403)
     else:
-        require(current["role"] in ("accountant", "director", "admin"), "Chỉ bộ phận tài chính xem sổ quỹ", 403)
+        require(current["role"] in BOOK_READERS, "Chỉ bộ phận tài chính xem sổ quỹ", 403)
     return transaction_list(start, end, limit, offset, department_id, fund_id)
 
 

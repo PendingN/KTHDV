@@ -648,10 +648,12 @@ def test_roles_and_access_control(stack: _LiveStack, staff) -> None:
         assert client.get(f"{stack.urls['planning']}/admin/actions", headers=acc).status_code == 403
         assert client.get(f"{stack.urls['identity']}/admin/data", headers=acc).status_code == 403
         assert client.get(f"{stack.urls['ledger']}/admin/data", headers=emp).status_code == 403
-        # Tự đăng ký luôn là nhân viên.
-        reg = client.post(f"{stack.urls['identity']}/users", json={
-            "email": f"tudangky.{os.getpid()}@congty.test", "name": "Tự đăng ký", "password": "Passw0rd123!",
-            "department_id": _department_id(stack, "KTH")})
+        # Không ai tự đăng ký được: chỉ admin cấp tài khoản, tài khoản mới luôn là nhân viên.
+        new_user = {"email": f"capmoi.{os.getpid()}@congty.test", "name": "Nhân viên mới", "password": "Passw0rd123!",
+                    "department_id": _department_id(stack, "KTH")}
+        assert client.post(f"{stack.urls['identity']}/users", json=new_user).status_code == 401
+        assert client.post(f"{stack.urls['identity']}/users", headers=emp, json=new_user).status_code == 403
+        reg = client.post(f"{stack.urls['identity']}/users", headers=_auth(staff["admin"]), json=new_user)
         assert reg.status_code == 201 and reg.json()["role"] == "employee"
 
 
@@ -891,6 +893,107 @@ def test_many_users_queue_claims_bulk_and_conflicts(stack: _LiveStack, staff) ->
         assert remind.status_code == 200 and remind.json()["reminded"] >= 1
         notes = client.get(f"{stack.urls['recurring']}/notifications", headers=mgr).json()
         assert any(n["message"].startswith(f"Nhắc: DN-{dup['id']}") for n in notes)
+
+
+def test_session_revocation_reaches_every_service(stack: _LiveStack, staff) -> None:
+    """Khóa tài khoản, đổi vai trò, đăng xuất có hiệu lực ngay ở Ledger (Python), Planning/Recurring (Node), Reporting (PHP)."""
+    I, L, P, R = (stack.urls[k] for k in ("identity", "ledger", "planning", "reporting"))
+    pid, today = os.getpid(), _today_hcm().isoformat()
+    admin = _auth(staff["admin"])
+
+    def user_id(email):
+        return next(u["id"] for u in client.get(f"{I}/users", headers=admin).json() if u["email"] == email)
+
+    with _client() as client:
+        # Token chỉ dùng sau khi bị khóa, nên service khác chưa từng nhớ phiên này.
+        locked = _auth(_ensure_staff(stack, f"khoa.{pid}@congty.test", "Ke Toan Bi Khoa", "accountant", "KT"))
+        assert client.patch(f"{I}/users/{user_id(f'khoa.{pid}@congty.test')}", headers=admin, json={"active": False}).status_code == 200
+        for url in (f"{L}/funds", f"{P}/requests?scope=pay", f"{stack.urls['recurring']}/notifications",
+                    f"{R}/reports?start={today}&end={today}"):
+            assert client.get(url, headers=locked).status_code == 401, url
+        # Hạ quyền kế toán xuống nhân viên: không ghi sổ được nữa dù JWT cũ vẫn ghi role accountant.
+        email = f"hacap.{pid}@congty.test"
+        demoted = _auth(_ensure_staff(stack, email, "Ke Toan Ha Cap", "accountant", "KT"))
+        assert client.patch(f"{I}/users/{user_id(email)}", headers=admin, json={"role": "employee"}).status_code == 200
+        assert client.get(f"{L}/transactions", headers=demoted).status_code == 401  # đổi vai trò buộc đăng nhập lại
+        fresh = client.post(f"{I}/auth/login", json={"email": email, "password": "Passw0rd123!"}).json()["access_token"]
+        assert client.get(f"{L}/transactions", headers=_auth(fresh)).status_code == 403
+        # Đăng xuất: token không dùng được ở service khác.
+        out = _auth(_ensure_staff(stack, f"dangxuat.{pid}@congty.test", "Dang Xuat", "accountant", "KT"))
+        assert client.post(f"{I}/auth/logout", headers=out).status_code == 200
+        assert client.get(f"{L}/funds", headers=out).status_code == 401
+
+
+def test_separation_of_duties_audit_ip_and_ledger_guards(stack: _LiveStack, staff) -> None:
+    """Kế toán không tự chi đơn của mình; KT trưởng xem số dư; IP trong nhật ký không giả được; quỹ không âm."""
+    import concurrent.futures
+    L, P = stack.urls["ledger"], stack.urls["planning"]
+    pid, today = os.getpid(), _today_hcm().isoformat()
+    pw = {"password": "Passw0rd123!"}
+    with _client() as client:
+        acc, dr, chief, emp = (_auth(staff[k]) for k in ("accountant", "director", "chief", "employee"))
+        other = _auth(_ensure_staff(stack, f"acc3.{pid}@congty.test", "Ke Toan Ba", "accountant", "KT"))
+        cash = _fund(client, stack, staff["accountant"], "cash")
+        income_cat = _category(client, stack, staff["accountant"], "OTHER_INCOME")
+        assert client.post(f"{L}/transactions", headers=acc, json={
+            "fund_id": cash["id"], "category_id": income_cat, "kind": "income", "amount": "5000000",
+            "occurred_on": today, "note": "Nạp quỹ"}).status_code == 201
+
+        # Kế toán gửi đơn của mình: được duyệt, nhưng chính mình không chi, không quyết toán được.
+        own = client.post(f"{P}/requests", headers=acc, json=_request_body(content="Kế toán mua sổ sách", amount="300000")).json()
+        assert client.post(f"{P}/requests/{own['id']}/approve", headers=dr, json=pw).json()["status"] == "approved"
+        self_pay = client.post(f"{P}/requests/{own['id']}/pay", headers=acc, json={"fund_id": cash["id"], **pw})
+        assert self_pay.status_code == 403 and "chính mình" in self_pay.json()["detail"]
+        bulk = client.post(f"{P}/requests/bulk", headers=acc, json={"action": "pay", "ids": [own["id"]], "fund_id": cash["id"], **pw}).json()
+        assert bulk["done"] == [] and bulk["failed"][0]["id"] == own["id"]
+        assert client.post(f"{P}/requests/{own['id']}/pay", headers=other, json={"fund_id": cash["id"], **pw}).status_code == 200
+        assert client.post(f"{P}/requests/{own['id']}/settle", headers=acc, json={"actual_amount": "300000", **pw}).status_code == 403
+        assert client.post(f"{P}/requests/{own['id']}/settle", headers=other, json={"actual_amount": "300000", **pw}).status_code == 200
+
+        # Kế toán trưởng thuộc bộ phận tài chính: thấy số dư và sổ quỹ.
+        chief_funds = {f["id"]: f["balance_minor"] for f in client.get(f"{L}/funds", headers=chief).json()}
+        assert chief_funds[cash["id"]] > 0
+        assert client.get(f"{L}/transactions", headers=chief).status_code == 200
+        dash = client.get(f"{stack.urls['reporting']}/dashboard?start={today}&end={today}", headers=chief).json()
+        assert dash["fund_total_minor"] > 0
+
+        # IP trong nhật ký: header do trình duyệt tự đặt bị bỏ qua; chỉ proxy có khóa nội bộ mới báo IP thay.
+        spoof = client.post(f"{P}/requests", headers={**emp, "X-Forwarded-For": "8.8.8.8", "X-Client-IP": "9.9.9.9"},
+                            json=_request_body(content="Thử IP giả trong nhật ký", amount="1000")).json()
+        proxied = client.post(f"{P}/requests", headers={**emp, "X-Client-IP": "10.1.2.3", "X-Proxy-Key": stack.internal_key},
+                              json=_request_body(content="Thử IP qua cổng giao diện", amount="1000")).json()
+        ips = [client.get(f"{P}/requests/{r['id']}", headers=emp).json()["events"][0]["ip"] for r in (spoof, proxied)]
+        assert ips == ["127.0.0.1", "10.1.2.3"]
+        for r in (spoof, proxied):
+            client.post(f"{P}/requests/{r['id']}/cancel", headers=emp, json=pw)
+
+        # Số trang quá lớn không làm hỏng câu SQL.
+        assert client.get(f"{P}/requests?scope=all&page=100000000000000000000", headers=acc).status_code == 200
+
+        # Hủy hoặc điều chỉnh phiếu thu không được làm quỹ âm.
+        fund = client.post(f"{L}/funds", headers=acc, json={"name": f"Quỹ thử {pid}", "kind": "other"}).json()
+        receipt = client.post(f"{L}/transactions", headers=acc, json={
+            "fund_id": fund["id"], "category_id": income_cat, "kind": "income", "amount": "1000000",
+            "occurred_on": today, "note": "Thu thử"}).json()
+        assert client.post(f"{L}/transfers", headers=acc, json={
+            "from_fund": fund["id"], "to_fund": cash["id"], "amount": "600000", "occurred_on": today}).status_code == 201
+        assert client.post(f"{L}/transactions/{receipt['id']}/reverse", headers=acc).status_code == 409
+        smaller = {"fund_id": fund["id"], "category_id": income_cat, "kind": "income", "occurred_on": today, "note": "Sửa số thu"}
+        assert client.post(f"{L}/transactions/{receipt['id']}/adjust", headers=acc, json={**smaller, "amount": "500000"}).status_code == 409
+        assert client.post(f"{L}/transactions/{receipt['id']}/adjust", headers=acc, json={**smaller, "amount": "700000"}).status_code == 200
+        assert {f["id"]: f["balance_minor"] for f in client.get(f"{L}/funds", headers=acc).json()}[fund["id"]] == 100000
+
+        # Điều chuyển ngược chiều cùng lúc: khóa theo thứ tự id nên không deadlock.
+        bank = _fund(client, stack, staff["accountant"], "bank")
+        assert client.post(f"{L}/transactions", headers=acc, json={
+            "fund_id": bank["id"], "category_id": income_cat, "kind": "income", "amount": "100",
+            "occurred_on": today, "note": "Nạp quỹ"}).status_code == 201
+        def move(pair):
+            with _client() as c:
+                return c.post(f"{L}/transfers", headers=acc, json={"from_fund": pair[0], "to_fund": pair[1], "amount": "1", "occurred_on": today}).status_code
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            codes = list(pool.map(move, [(cash["id"], bank["id"]), (bank["id"], cash["id"])] * 6))
+        assert codes == [201] * 12, codes
 
 
 def test_recurring_company_costs(stack: _LiveStack, staff) -> None:

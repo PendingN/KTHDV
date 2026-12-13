@@ -38,6 +38,13 @@ hoặc từ chối ngay trong màn hình này. Kế toán hủy được đơn t
 khẩu (sai 5 lần khóa 2 phút). Planning lưu vào `request_events` tài khoản, thời gian, IP, trình duyệt, thiết bị và ảnh chụp trang
 lúc xác nhận (`request_evidence`, ô mật khẩu không bị chụp). Giám đốc và kế toán bấm "Ảnh xác thực" trong lịch sử đơn để xem.
 Lưu ý: trình duyệt không cho web tự chụp cả màn hình máy, nên ảnh là nội dung trang KTHDV lúc xác nhận.
+IP trong nhật ký là IP của kết nối; header `X-Forwarded-For` do trình duyệt gửi bị bỏ qua, chỉ cổng giao diện (kèm khóa nội bộ)
+được báo IP thật của người dùng.
+
+**Tài khoản và phiên đăng nhập**: chỉ admin cấp tài khoản (Identity `POST /users`, trang quản trị); không có tự đăng ký. Mọi
+service hỏi Identity (`/internal/sessions/check`, nhớ kết quả 10 giây) để biết phiên còn hiệu lực và vai trò hiện tại, nên khóa
+tài khoản, đổi vai trò hoặc đăng xuất có hiệu lực ngay ở mọi service. Người gửi đơn không tự duyệt, tự chi tiền hay tự quyết toán
+đơn của mình (kế toán gửi đơn thì kế toán khác chi).
 
 **Quy tắc duyệt theo mức tiền** (bảng `approval_rules` của Planning, admin sửa ở trang quản trị `8090` → Planning → các
 thao tác "Quy tắc duyệt: xem / thêm mức / sửa mức / xóa mức"). Mỗi mức gồm: từ số tiền, người duyệt (Trưởng phòng hoặc Giám đốc),

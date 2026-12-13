@@ -347,7 +347,51 @@ export async function peer(name, method, route, token, body, idempotencyKey) {
   );
   return data;
 }
-export const FINANCE_ROLES = ['accountant', 'chief', 'director', 'admin']; // chief: kế toán trưởng
+// JWT chỉ chứng minh token do Identity ký; phiên còn hiệu lực và vai trò, phòng ban hiện tại phải hỏi Identity
+// để đăng xuất, khóa tài khoản hoặc đổi vai trò có hiệu lực ngay. Kết quả được nhớ vài giây cho đỡ tải.
+const SESSION_CACHE_MS = 10000;
+const sessionCache = new Map();
+export async function sessionUser(user, check = (jti) => peer('identity', 'POST', '/internal/sessions/check', undefined, { jti })) {
+  const invalid = 'Phiên đã hết hạn hoặc tài khoản bị khóa';
+  let jti;
+  try {
+    jti = JSON.parse(Buffer.from(user.token.split('.')[1], 'base64url').toString('utf8')).jti;
+  } catch {
+    jti = undefined;
+  }
+  requireThat(typeof jti === 'string' && jti.length > 0 && jti.length <= 64, invalid, 401);
+  const cached = sessionCache.get(jti);
+  let fresh = cached && cached.until > Date.now() ? cached.user : null;
+  if (!fresh) {
+    try {
+      fresh = await check(jti);
+    } catch (error) {
+      sessionCache.delete(jti);
+      if (error.status === 401) requireThat(false, invalid, 401);
+      requireThat(false, 'Chưa kiểm tra được phiên đăng nhập', 503);
+    }
+    if (sessionCache.size > 5000) sessionCache.clear();
+    sessionCache.set(jti, { user: fresh, until: Date.now() + SESSION_CACHE_MS });
+  }
+  requireThat(fresh && fresh.id === user.id, invalid, 401);
+  return {
+    ...user,
+    email: fresh.email,
+    name: fresh.name || '',
+    role: fresh.role,
+    department_id: Number.isSafeInteger(fresh.department_id) ? fresh.department_id : null,
+  };
+}
+// IP người dùng cho nhật ký xác thực. Không tin X-Forwarded-For vì trình duyệt tự đặt được.
+// Chỉ nhận X-Client-IP khi cổng giao diện (proxy của hệ thống) gửi kèm khóa nội bộ; còn lại dùng IP của kết nối.
+export function clientIp(remoteAddress, headers, key = process.env.INTERNAL_KEY || '') {
+  const clean = (value) => String(value || '').trim().replace(/^::ffff:/, '').slice(0, 64);
+  const given = Buffer.from(String(headers['x-proxy-key'] || ''));
+  const expected = Buffer.from(key);
+  const fromProxy = expected.length > 0 && given.length === expected.length && timingSafeEqual(given, expected);
+  return fromProxy && headers['x-client-ip'] ? clean(headers['x-client-ip']) : clean(remoteAddress);
+}
+export const FINANCE_ROLES =['accountant', 'chief', 'director', 'admin']; // chief: kế toán trưởng
 export function allow(user, roles, message = 'Vai trò của bạn không được phép thực hiện thao tác này') {
   requireThat(user && roles.includes(user.role), message, 403);
 }
@@ -522,7 +566,7 @@ export async function start(name, handler) {
         } else {
           const match = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization || '');
           requireThat(match, 'Cần đăng nhập', 401);
-          user = verifyJwt(match[1]);
+          user = await sessionUser(verifyJwt(match[1]));
         }
         if (method === 'GET' && route === '/auth/me') {
           const { token, ...publicUser } = user;
@@ -550,9 +594,8 @@ export async function start(name, handler) {
           }
         }
         // Thông tin máy gửi yêu cầu, dùng cho nhật ký xác thực (IP, trình duyệt, thiết bị).
-        const forwarded = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim();
         const client = {
-          ip: (forwarded || request.socket.remoteAddress || '').replace(/^::ffff:/, '').slice(0, 64),
+          ip: clientIp(request.socket.remoteAddress, request.headers),
           user_agent: String(request.headers['user-agent'] || '').slice(0, 300),
           device: String(request.headers['x-client-device'] || '').slice(0, 200),
         };

@@ -184,6 +184,26 @@ function peer(string $name, string $method, string $path, ?string $token = null,
 
 const FINANCE_ROLES = ['accountant', 'chief', 'director', 'admin']; // chief: kế toán trưởng
 
+// JWT chỉ chứng minh token do Identity ký; phiên còn hiệu lực và vai trò, phòng ban hiện tại phải hỏi Identity
+// để đăng xuất, khóa tài khoản hoặc đổi vai trò có hiệu lực ngay.
+function session_user(array $user): array {
+    $invalid = 'Phiên đã hết hạn hoặc tài khoản bị khóa';
+    check(is_string($user['jti'] ?? null) && $user['jti'] !== '' && strlen($user['jti']) <= 64, $invalid, 401);
+    try {
+        $fresh = peer('identity', 'POST', '/internal/sessions/check', null, ['jti' => $user['jti']]);
+    } catch (ApiError $error) {
+        check($error->getCode() !== 401, $invalid, 401);
+        throw new ApiError('Chưa kiểm tra được phiên đăng nhập', 503);
+    }
+    check(($fresh['id'] ?? null) === $user['id'], $invalid, 401);
+    return array_merge($user, [
+        'email' => (string)$fresh['email'],
+        'name' => (string)($fresh['name'] ?? ''),
+        'role' => (string)$fresh['role'],
+        'department_id' => is_int($fresh['department_id'] ?? null) ? $fresh['department_id'] : null,
+    ]);
+}
+
 // Đọc phiếu thu/chi từ Ledger; $department = null nghĩa là toàn công ty.
 function ledger_records(?int $department, string $start, string $end): array {
     $result = [];
@@ -615,7 +635,7 @@ function serve(string $name, callable $handler): void {
         } else {
             $authHeader = header_value('Authorization');
             check(preg_match('/^Bearer\s+(\S+)$/iD', $authHeader, $match), 'Cần đăng nhập', 401);
-            $user = verify_jwt($match[1]);
+            $user = session_user(verify_jwt($match[1]));
             $user['token'] = $match[1];
         }
 

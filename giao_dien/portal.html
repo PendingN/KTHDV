@@ -442,7 +442,7 @@ function confirmAction({title, lead, rows = [], amount, checks = [], extra = [],
     (form.querySelector('[data-autofocus]') || pw).focus();
   });
 }
-// ---------- Đăng nhập / đăng ký ----------
+// ---------- Đăng nhập ----------
 function signOut() { token = ''; me = null; sessionStorage.removeItem('portal_token'); $('#side').hidden = true; document.body.classList.remove('in'); history.replaceState(null, '', location.pathname); renderLogin(); }
 function renderLogin(info) {
   const err = h('div');
@@ -450,7 +450,7 @@ function renderLogin(info) {
     h('div', {class: 'f'}, h('label', {for: 'l-email', text: 'Email công ty'}), h('input', {id: 'l-email', type: 'email', autocomplete: 'username'})),
     h('div', {class: 'f'}, h('label', {for: 'l-pass', text: 'Mật khẩu'}), h('input', {id: 'l-pass', type: 'password', autocomplete: 'current-password'})),
     h('button', {class: 'btn-main', type: 'submit', text: 'Đăng nhập'}),
-    h('p', {}, h('button', {type: 'button', class: 'link', text: 'Đăng ký tài khoản nhân viên', onclick: renderRegister})));
+    h('p', {class: 'muted', text: 'Chưa có tài khoản? Liên hệ quản trị hệ thống để được cấp.'}));
   form.onsubmit = async e => {
     e.preventDefault(); err.replaceChildren();
     try {
@@ -460,26 +460,6 @@ function renderLogin(info) {
   };
   $('#main').replaceChildren(h('div', {class: 'auth'}, h('div', {class: 'brand'}, 'KTHDV', h('span', {text: '.'})), form));
   $('#l-email').focus();
-}
-async function renderRegister() {
-  try { depts = await api('identity', '/departments'); } catch { depts = []; }
-  const err = h('div');
-  const form = h('form', {class: 'card', novalidate: true}, h('h1', {text: 'Đăng ký'}), err,
-    h('div', {class: 'f'}, h('label', {for: 'r-name', text: 'Họ và tên'}), h('input', {id: 'r-name', autocomplete: 'name'})),
-    h('div', {class: 'f'}, h('label', {for: 'r-email', text: 'Email công ty'}), h('input', {id: 'r-email', type: 'email', autocomplete: 'email'})),
-    h('div', {class: 'f'}, h('label', {for: 'r-dept', text: 'Phòng ban'}), h('select', {id: 'r-dept'}, h('option', {value: '', text: '—'}), ...depts.filter(d => d.active).map(d => h('option', {value: d.id, text: d.name})))),
-    h('div', {class: 'f'}, h('label', {for: 'r-pass', text: 'Mật khẩu (từ 8 ký tự)'}), h('input', {id: 'r-pass', type: 'password', autocomplete: 'new-password'})),
-    h('button', {class: 'btn-main', type: 'submit', text: 'Tạo tài khoản'}),
-    h('p', {}, h('button', {type: 'button', class: 'link', text: '← Đăng nhập', onclick: () => renderLogin()})));
-  form.onsubmit = async e => {
-    e.preventDefault(); err.replaceChildren();
-    const body = {name: $('#r-name').value.trim(), email: $('#r-email').value.trim(), password: $('#r-pass').value, department_id: Number($('#r-dept').value)};
-    if (body.name.length < 2 || !/^\S+@\S+\.\S+$/.test(body.email) || !body.department_id || body.password.length < 8)
-      return err.append(msg('Điền đủ họ tên, email hợp lệ, phòng ban và mật khẩu từ 8 ký tự.'));
-    try { await api('identity', '/users', {method: 'POST', body}); renderLogin('Đã tạo tài khoản, mời đăng nhập.'); }
-    catch (e2) { err.append(msg(e2.message)); }
-  };
-  $('#main').replaceChildren(h('div', {class: 'auth'}, h('div', {class: 'brand'}, 'KTHDV', h('span', {text: '.'})), form));
 }
 
 // ---------- Khung: một cổng, màn hình theo vai trò ----------
@@ -1390,17 +1370,19 @@ async function renderPay(paidTab) {
       text: v + ' ' + list.filter(r => k === 'all' || (k === 'mine' ? r.assignee_id === me.id : r.assignee_id == null)).length, onclick: () => { filters.pick = k; draw(); }})));
     const shown = list.filter(matches).filter(r => filters.pick === 'all' || (filters.pick === 'mine' ? r.assignee_id === me.id : r.assignee_id == null));
     for (const id of [...selected]) if (!list.some(r => r.id === id)) selected.delete(id);
-    const allBox = h('input', {type: 'checkbox', 'aria-label': 'Chọn tất cả đơn đang lọc', checked: shown.length > 0 && shown.every(r => selected.has(r.id)),
-      onchange: e => { shown.forEach(r => e.target.checked ? selected.add(r.id) : selected.delete(r.id)); draw(); }});
+    const selectable = shown.filter(r => r.requester_id !== me.id);
+    const allBox = h('input', {type: 'checkbox', 'aria-label': 'Chọn tất cả đơn đang lọc', checked: selectable.length > 0 && selectable.every(r => selected.has(r.id)),
+      onchange: e => { selectable.forEach(r => e.target.checked ? selected.add(r.id) : selected.delete(r.id)); draw(); }});
     holder.replaceChildren(
       table([...(paidTab ? [] : [[allBox, 'pick']]), ['Người đề nghị'], ['Nội dung'], ['Số tiền', 'num'], ['Người xử lý'], ['', 'act']], shown, r => [
-        ...(paidTab ? [] : [pickBox(r, draw)]),
+        ...(paidTab ? [] : [r.requester_id === me.id ? h('td') : pickBox(r, draw)]),
         h('td', {}, h('div', {class: 'person'}, avatar(r.requester_name), h('div', {}, r.requester_name, autoTag(r), h('div', {class: 'sub', text: `${code(r)} · ${deptName(r.department_id)}`})))),
         h('td', {title: r.content}, r.content, h('div', {class: 'sub'}, r.kind_label, Number(r.has_attachment) ? ' · có chứng từ' : '')),
         h('td', {class: 'num'}, h('b', {text: vnd(r.amount_minor)}), fxTag(r), h('div', {}, ageTag(r))),
         h('td', {}, whoTag(r) || h('button', {class: 'link', text: 'Nhận xử lý', onclick: e => { e.stopPropagation(); claim(r); }}),
           r.assignee_id === me.id && !paidTab ? h('button', {class: 'link', style: 'font-size:12px;font-weight:500', text: 'Trả lại', onclick: e => { e.stopPropagation(); claim(r, true); }}) : null),
-        h('td', {class: 'act'}, eyeBtn(r), ' ', paidTab ? h('button', {class: 'btn-main btn-pill', text: 'Quyết toán', onclick: e => settle(r, e.currentTarget)})
+        h('td', {class: 'act'}, eyeBtn(r), ' ', r.requester_id === me.id ? h('span', {class: 'muted', title: 'Kế toán khác chi và quyết toán đơn của bạn', text: 'Đơn của bạn'})
+          : paidTab ? h('button', {class: 'btn-main btn-pill', text: 'Quyết toán', onclick: e => settle(r, e.currentTarget)})
           : h('button', {class: 'btn-main btn-pill', text: 'Chi tiền', onclick: e => pay(r, e.currentTarget)})),
       ], filters.q || filters.dept || filters.pick !== 'all' ? 'Không có đơn nào khớp bộ lọc.' : paidTab ? 'Không có khoản nào chờ quyết toán.' : 'Không có đề nghị nào chờ chi.'),
       paidTab ? '' : bulkBar(shown, n => `Chi ${n} đơn`, bulkPay) || '');
