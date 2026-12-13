@@ -1,4 +1,4 @@
-# KTHDV – Xin và duyệt kinh phí công ty
+# Finova – Xin và duyệt kinh phí công ty
 
 Nhân viên xin kinh phí, sếp duyệt, kế toán chi tiền. Hệ thống gồm 6 service ở các cổng riêng, gọi nhau qua HTTP:
 
@@ -37,7 +37,7 @@ hoặc từ chối ngay trong màn hình này. Kế toán hủy được đơn t
 **Xác thực ở mọi bước** (gửi, duyệt, từ chối, hủy, chi tiền, quyết toán): bấm nút thì hộp xác nhận mới hiện, người dùng nhập lại mật
 khẩu (sai 5 lần khóa 2 phút). Planning lưu vào `request_events` tài khoản, thời gian, IP, trình duyệt, thiết bị và ảnh chụp trang
 lúc xác nhận (`request_evidence`, ô mật khẩu không bị chụp). Giám đốc và kế toán bấm "Ảnh xác thực" trong lịch sử đơn để xem.
-Lưu ý: trình duyệt không cho web tự chụp cả màn hình máy, nên ảnh là nội dung trang KTHDV lúc xác nhận.
+Lưu ý: trình duyệt không cho web tự chụp cả màn hình máy, nên ảnh là nội dung trang Finova lúc xác nhận.
 IP trong nhật ký là IP của kết nối; header `X-Forwarded-For` do trình duyệt gửi bị bỏ qua, chỉ cổng giao diện (kèm khóa nội bộ)
 được báo IP thật của người dùng.
 

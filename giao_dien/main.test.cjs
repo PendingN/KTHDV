@@ -27,7 +27,7 @@ test("Node admin serves the page and proxies the selected service", async () => 
 
   const page = await fetch(`${origin}/admin`);
   assert.equal(page.status, 200);
-  assert.match(await page.text(), /KTHDV/);
+  assert.match(await page.text(), /Finova/);
 
   const result = await fetch(`${origin}/api/identity/health?check=1`, {
     headers: { authorization: "Bearer test-token" },

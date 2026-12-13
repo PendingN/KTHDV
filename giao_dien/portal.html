@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tài chính nội bộ · KTHDV</title>
+<title>Tài chính nội bộ · Finova</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%226%22 fill=%22%231f3a5f%22/%3E%3Ctext x=%2216%22 y=%2223%22 font-size=%2218%22 text-anchor=%22middle%22 fill=%22white%22 font-family=%22Arial%22%3E%E2%82%AB%3C/text%3E%3C/svg%3E">
 <style>
 :root{--side:#33266b;--side-2:#43358a;--bg:#eef0fa;--card:#fff;--ink:#1f2333;--muted:#6c7086;--line:#e6e7f0;--soft:#f5f5fb;--accent:#5a3fc0;--accent-2:#4a32a6;--accent-soft:#ebe6fb;--ok:#1f9d55;--ok-soft:#dcf4e6;--warn:#8a5a00;--warn-soft:#fff0d4;--info:#1f5f99;--info-soft:#dfedf9;--bad:#c0392b;--bad-soft:#fde4e1}
@@ -285,7 +285,7 @@ td.pick input,th.pick input{width:16px;height:16px;cursor:pointer}
 </head>
 <body>
 <aside id="side" hidden>
-  <div class="brand">KTHDV<span>.</span></div>
+  <div class="brand">Finova<span>.</span></div>
   <nav id="nav" aria-label="Chức năng"></nav>
   <div class="side-foot">
     <div class="who"><span class="av" id="me-av"></span><div><b id="me"></b><small id="me-role"></small></div></div>
@@ -458,7 +458,7 @@ function renderLogin(info) {
       token = r.access_token; sessionStorage.setItem('portal_token', token); await start();
     } catch (e2) { err.append(msg(e2.message)); }
   };
-  $('#main').replaceChildren(h('div', {class: 'auth'}, h('div', {class: 'brand'}, 'KTHDV', h('span', {text: '.'})), form));
+  $('#main').replaceChildren(h('div', {class: 'auth'}, h('div', {class: 'brand'}, 'Finova', h('span', {text: '.'})), form));
   $('#l-email').focus();
 }
 
@@ -785,7 +785,7 @@ async function fullView(r, trigger) {
   const line = (label, ...value) => h('p', {class: 'ln'}, h('span', {class: 'lb', text: label}), ...value);
   const paper = h('article', {class: 'paper', 'aria-label': 'Giấy đề nghị ' + code(d)},
     h('table', {class: 'hd'}, h('tr', {},
-      h('td', {}, h('div', {class: 'up', text: 'CÔNG TY KTHDV'}), h('div', {class: 'b u', text: deptName(d.department_id).toUpperCase()}), h('div', {class: 'no', text: 'Số: ' + code(d)})),
+      h('td', {}, h('div', {class: 'up', text: 'CÔNG TY FINOVA'}), h('div', {class: 'b u', text: deptName(d.department_id).toUpperCase()}), h('div', {class: 'no', text: 'Số: ' + code(d)})),
       h('td', {}, h('div', {class: 'b', text: 'CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM'}), h('div', {class: 'b u', text: 'Độc lập - Tự do - Hạnh phúc'}),
         h('div', {class: 'it', text: `Ngày ${today_.getDate()} tháng ${today_.getMonth() + 1} năm ${today_.getFullYear()}`})))),
     h('h1', {class: 'tt', text: d.auto ? 'GIẤY ĐỀ NGHỊ THANH TOÁN' : 'GIẤY ĐỀ NGHỊ CẤP KINH PHÍ'}),
@@ -1206,7 +1206,7 @@ function reportPaper(r) {
   const d = new Date();
   return h('article', {class: 'paper', 'aria-label': 'Báo cáo chi phí ' + monthLabel(r.ym)},
     h('table', {class: 'hd'}, h('tr', {},
-      h('td', {}, h('div', {class: 'up', text: 'CÔNG TY KTHDV'}), h('div', {class: 'b u', text: 'PHÒNG KẾ TOÁN'})),
+      h('td', {}, h('div', {class: 'up', text: 'CÔNG TY FINOVA'}), h('div', {class: 'b u', text: 'PHÒNG KẾ TOÁN'})),
       h('td', {}, h('div', {class: 'b', text: 'CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM'}), h('div', {class: 'b u', text: 'Độc lập - Tự do - Hạnh phúc'}),
         h('div', {class: 'it', text: `Ngày ${d.getDate()} tháng ${d.getMonth() + 1} năm ${d.getFullYear()}`})))),
     h('h1', {class: 'tt', text: 'BÁO CÁO CHI PHÍ ' + monthLabel(r.ym).toUpperCase()}),
