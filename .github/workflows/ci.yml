@@ -75,12 +75,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Thư mục template/ chưa được đưa lên repo thì bỏ qua job này thay vì báo lỗi.
+      - name: Detect template project
+        id: template
+        working-directory: .
+        run: |
+          if [ -f template/package.json ] && [ -f template/pnpm-lock.yaml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Chưa có template/ trong repo, bỏ qua kiểm tra frontend template."
+          fi
+
       - name: Setup pnpm
+        if: steps.template.outputs.present == 'true'
         uses: pnpm/action-setup@v4
         with:
           version: 10.32.1
 
       - name: Setup Node.js
+        if: steps.template.outputs.present == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -88,16 +102,21 @@ jobs:
           cache-dependency-path: template/pnpm-lock.yaml
 
       - name: Install dependencies
+        if: steps.template.outputs.present == 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Type check
+        if: steps.template.outputs.present == 'true'
         run: pnpm exec tsc --noEmit
 
       - name: Lint
+        if: steps.template.outputs.present == 'true'
         run: pnpm lint
 
       - name: Build
+        if: steps.template.outputs.present == 'true'
         run: pnpm build
 
       - name: Proxy & unit tests
+        if: steps.template.outputs.present == 'true'
         run: pnpm test
