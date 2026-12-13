@@ -1,4 +1,4 @@
-# KTHDV – Xin và duyệt kinh phí công ty
+# Finova – Xin và duyệt kinh phí công ty
 
 Nhân viên xin kinh phí, sếp duyệt, kế toán chi tiền. Hệ thống gồm 6 service ở các cổng riêng, gọi nhau qua HTTP:
 
@@ -12,11 +12,12 @@ Nhân viên xin kinh phí, sếp duyệt, kế toán chi tiền. Hệ thống g�
 
 | Vai trò | Màn hình ở cổng 3000 |
 | --- | --- |
-| Nhân viên | **Đề nghị của tôi**: gửi đơn 3 ô (Loại, Nội dung, Số tiền) + ảnh hóa đơn/báo giá nếu có, theo dõi tiến trình |
+| Nhân viên | **Đề nghị của tôi**: gửi đơn tạm ứng hoặc thanh toán hoàn chi (một số tiền hoặc nhiều dòng), tối đa 5 tệp chứng từ, tài khoản nhận tiền, theo dõi tiến trình và khoản tạm ứng chưa quyết toán |
 | Trưởng phòng | **Duyệt đề nghị** của phòng mình (nút ✓ / ✕), xem chứng từ ngay trong hộp duyệt |
 | Giám đốc | **Duyệt đề nghị** theo quy tắc mức tiền hoặc của trưởng phòng; xem tất cả và ảnh xác thực |
 | Kế toán trưởng | **Duyệt đề nghị**: ký các đơn mà quy tắc yêu cầu kế toán trưởng ký |
-| Kế toán | **Chi tiền**: số dư các quỹ, đơn chờ chi (chọn quỹ, chi qua Ledger), đơn chờ quyết toán (nhập số thực tế theo chứng từ) |
+| Kế toán | **Chi tiền**: số dư các quỹ, đơn chờ chi (mã VietQR chuyển khoản, mã 2 lớp cho khoản lớn), đơn chờ quyết toán (theo từng dòng), công nợ tạm ứng, đối soát sao kê ngân hàng |
+| Mọi người | **Cài đặt**: tài khoản nhận tiền, nhận thông báo qua email/Telegram, xác thực 2 lớp |
 | Kế toán, KT trưởng, Giám đốc, Trưởng phòng | **Báo cáo**: chi phí theo phòng tháng này so với tháng trước, ngân sách sắp vượt, đơn đã chi trong tháng |
 
 ```
@@ -37,7 +38,7 @@ hoặc từ chối ngay trong màn hình này. Kế toán hủy được đơn t
 **Xác thực ở mọi bước** (gửi, duyệt, từ chối, hủy, chi tiền, quyết toán): bấm nút thì hộp xác nhận mới hiện, người dùng nhập lại mật
 khẩu (sai 5 lần khóa 2 phút). Planning lưu vào `request_events` tài khoản, thời gian, IP, trình duyệt, thiết bị và ảnh chụp trang
 lúc xác nhận (`request_evidence`, ô mật khẩu không bị chụp). Giám đốc và kế toán bấm "Ảnh xác thực" trong lịch sử đơn để xem.
-Lưu ý: trình duyệt không cho web tự chụp cả màn hình máy, nên ảnh là nội dung trang KTHDV lúc xác nhận.
+Lưu ý: trình duyệt không cho web tự chụp cả màn hình máy, nên ảnh là nội dung trang Finova lúc xác nhận.
 IP trong nhật ký là IP của kết nối; header `X-Forwarded-For` do trình duyệt gửi bị bỏ qua, chỉ cổng giao diện (kèm khóa nội bộ)
 được báo IP thật của người dùng.
 
@@ -67,6 +68,44 @@ ngay trong trình duyệt, không cần thư viện ngoài.
 chọn VND / USD. Planning gọi FX `/convert` lúc gửi đơn, lưu đơn bằng VND (để duyệt, ngân sách, chi tiền như thường) và giữ số USD,
 tỷ giá, ngày tỷ giá ở bảng `request_fx`; giấy đề nghị ghi rõ "850,50 USD × tỷ giá 25.400 = 21.602.700 đ". Dữ liệu mẫu có sẵn tỷ
 giá 25.400 và ngân sách mua sắm quý cho phòng KD, KTH.
+
+**Đơn nhiều dòng, nhiều tệp, người nhận tiền**: đơn có thể gồm 1–20 dòng (nội dung, số lượng, đơn giá; tổng đơn bằng tổng các dòng,
+chỉ VND) và tối đa 5 tệp ảnh/PDF (bảng `request_items`, `request_files`; API cũ `/attachment` vẫn trả tệp đầu tiên). Tài khoản nhận
+tiền lưu ở Identity (`/me/bank-account`) để điền sẵn, hoặc nhập tài khoản khác (trả thẳng cho nhà cung cấp); khi chi, kế toán thấy mã
+**VietQR** (chuẩn EMVCo của NAPAS, tạo ngay trong trình duyệt bởi `giao_dien/vietqr.js`) đã điền ngân hàng, số tài khoản, số tiền và
+nội dung `DN-…`.
+
+**Tạm ứng và thanh toán hoàn chi**: *Tạm ứng* (mặc định) đi như trước: chi tiền rồi quyết toán theo chứng từ, có thể nhập số thực chi
+từng dòng. *Thanh toán hoàn chi* (nhân viên đã tự chi) bắt buộc kèm hóa đơn; kế toán chi xong là đơn tự quyết toán. Tab **Chi tiền →
+Công nợ tạm ứng** (Planning `/advances`) liệt kê ai đang giữ tạm ứng, bao nhiêu, bao lâu; người duyệt được nhắc khi người gửi còn nợ
+tạm ứng.
+
+**Điều chỉnh ngân sách** (tab **Duyệt đề nghị → Điều chỉnh ngân sách**): trưởng phòng, kế toán hoặc kế toán trưởng đề nghị tăng hạn mức
+hoặc chuyển từ ngân sách khác (trưởng phòng chỉ trong phòng mình); giám đốc duyệt hoặc từ chối, người đề nghị không tự duyệt. Khi
+chuyển, Planning kiểm tra ngân sách nguồn còn đủ (theo số đã chi ở Ledger) ngay lúc duyệt.
+
+**Dự báo dòng tiền** (tab **Báo cáo**, bộ phận tài chính; Reporting `/forecast?days=30|60|90`): số dư các quỹ VND hôm nay, trừ các
+đơn đang chờ duyệt/chờ chi (ngày chi ước tính theo bước) và các kỳ chi phí định kỳ sắp tới, cộng thu bình quân 90 ngày qua nếu chọn;
+chia theo tuần và cảnh báo ngày đầu tiên quỹ có thể âm.
+
+**Đối soát sao kê** (tab **Chi tiền → Đối soát sao kê**): tải file CSV xuất từ internet banking (`giao_dien/statement.js` tự nhận cột
+Ngày, Số tiền hoặc Ghi nợ/Ghi có, Nội dung, Mã GD; bỏ các dòng tiêu đề phía trên). Ledger (`/statements/import`) bỏ dòng đã nhập,
+tự ghép dòng sao kê với phiếu cùng quỹ, cùng số tiền, trong khoảng −5/+3 ngày, ưu tiên dòng có mã `DN-…`; dòng còn lại ghép tay.
+Màn hình cũng liệt kê phiếu trong sổ chưa thấy trên sao kê.
+
+**Đọc hóa đơn bằng AI**: ở mẫu đơn, bấm "AI đọc" trên tệp đính kèm để Claude (`claude-opus-5-5`, SDK `@anthropic-ai/sdk`) đọc người
+bán, số hóa đơn, ngày, các dòng hàng và tổng tiền rồi điền sẵn đơn (dòng thuế được thêm tự động). Sau khi gửi, Planning đọc nền các
+tệp và lưu kết quả (`request_invoice_reads`); người duyệt thấy "Đối chiếu hóa đơn (AI)" khớp hay lệch số đề nghị. Yêu cầu bị từ chối
+được máy chủ Anthropic tự chạy lại trên mô hình dự phòng (`fallbacks: "default"`). Mỗi người tối đa 30 lượt đọc mỗi giờ. Tính năng tự
+bật khi máy chạy Planning có thông tin đăng nhập Anthropic (xem *Cấu hình tùy chọn*), tắt bằng `INVOICE_AI=off`.
+
+**Xác thực 2 lớp cho khoản chi lớn**: mỗi người bật ở **Cài đặt** (quét mã QR bằng Google/Microsoft Authenticator, mã TOTP 6 số,
+mã đã dùng không dùng lại). Chi tiền từ `OTP_MIN_AMOUNT` (mặc định 50 triệu, kể cả chi nhiều đơn một lần) phải nhập thêm mã; kế toán
+chưa bật thì không chi được khoản đó. Admin gỡ 2 lớp cho người mất điện thoại bằng `PATCH /users/{id}` với `{"reset_totp": true}`.
+
+**Thông báo ngoài app**: mỗi thông báo trong app được Recurring xếp hàng gửi qua email (SMTP) và/hoặc Telegram theo **Cài đặt** của
+người nhận (`notify_settings`, `notification_deliveries`); gửi lỗi được thử lại ở các vòng 30 giây, tối đa 5 lần. Nút "Gửi thử"
+kiểm tra kênh ngay.
 
 ## Cài đặt
 
@@ -122,6 +161,20 @@ Chạy riêng một service (dùng khi demo Outbox: tắt Planning, ghi phiếu 
 
 Không commit `config.local.json` hoặc `data/internal.key`.
 
+### Cấu hình tùy chọn (biến môi trường)
+
+| Biến | Dùng cho |
+| --- | --- |
+| `SMTP_HOST`, `SMTP_PORT` (587; 465 dùng SSL), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Gửi thông báo qua email |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME` | Gửi thông báo qua bot Telegram (tạo bot với @BotFather; người dùng nhắn `/start` cho bot rồi lưu mã chat ở Cài đặt) |
+| `PORTAL_URL` | Liên kết trong email/Telegram (mặc định `http://127.0.0.1:3000`) |
+| `OTP_MIN_AMOUNT` | Mức chi cần mã 2 lớp, số đồng (mặc định `50000000`) |
+| `INVOICE_AI` | `off` để tắt đọc hóa đơn bằng AI; `on` để bật khi đã có thông tin đăng nhập theo cách khác |
+| `ANTHROPIC_API_KEY` | Khóa API cho đọc hóa đơn, nếu không dùng `ant auth login` |
+
+Đọc hóa đơn bằng AI cần thông tin đăng nhập Anthropic trên máy chạy Planning: chạy `ant auth login` (đăng nhập bằng trình duyệt vào
+tài khoản Claude Console), hoặc đặt `ANTHROPIC_API_KEY`. Chi phí gọi API tính vào tài khoản Console đó.
+
 ## Kiểm thử
 
 ```powershell
@@ -132,4 +185,6 @@ php php/fx/index.php --self-test
 ```
 
 `tests/test_integration.py` khởi động cả 6 service trên cổng `18301–18306` với database tạm `kthdv_e2e_*`, chạy luồng xin, duyệt,
-chi tiền, quyết toán, cảnh báo ngân sách, chi phí định kỳ, báo cáo và kịch bản Planning tạm ngừng (Outbox), rồi xóa database tạm.
+chi tiền, quyết toán, cảnh báo ngân sách, chi phí định kỳ, báo cáo và kịch bản Planning tạm ngừng (Outbox), đơn nhiều dòng/nhiều tệp,
+tạm ứng và thanh toán hoàn chi, xác thực 2 lớp, điều chỉnh ngân sách, gửi Telegram (máy chủ giả), đối soát sao kê và dự báo dòng
+tiền, rồi xóa database tạm. Kiểm thử không gọi AI thật (`INVOICE_AI=off`; phần đọc hóa đơn được kiểm bằng hàm gọi giả).

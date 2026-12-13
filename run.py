@@ -202,7 +202,7 @@ def check_ports(names, include_ui):
     if occupied:
         raise SystemExit(
             "Không khởi động thêm vì các cổng đang được sử dụng: " + ", ".join(occupied)
-            + ".\nNếu KTHDV đã chạy, hãy dùng bản đang mở. Muốn chạy lại, nhấn Ctrl+C ở cửa sổ cũ trước."
+            + ".\nNếu Finova đã chạy, hãy dùng bản đang mở. Muốn chạy lại, nhấn Ctrl+C ở cửa sổ cũ trước."
             + "\nCó thể đổi PORT_BASE, FRONTEND_PORT và ADMIN_PORT nếu cổng thuộc ứng dụng khác."
         )
 

@@ -27,13 +27,25 @@ test("Node admin serves the page and proxies the selected service", async () => 
 
   const page = await fetch(`${origin}/admin`);
   assert.equal(page.status, 200);
-  assert.match(await page.text(), /KTHDV/);
+  assert.match(await page.text(), /Finova/);
 
   const result = await fetch(`${origin}/api/identity/health?check=1`, {
     headers: { authorization: "Bearer test-token" },
   });
   assert.equal(result.status, 200);
   assert.deepEqual(await result.json(), { method: "GET", url: "/health?check=1", body: "" });
+
+  // Chỉ các script trong danh sách được phục vụ; đường dẫn khác (kể cả lách thư mục) thì không.
+  for (const file of ["/vendor/html2canvas.min.js", "/vendor/qrcode.js", "/vietqr.js", "/statement.js"]) {
+    const res = await fetch(origin + file);
+    assert.equal(res.status, 200, file);
+    assert.match(res.headers.get("content-type"), /javascript/);
+  }
+  for (const file of ["/vendor/qrcode.LICENSE", "/main.js", "/vendor/..%2Fmain.js"]) {
+    const res = await fetch(origin + file);
+    assert.notEqual(res.status, 200, file);
+    await res.arrayBuffer();
+  }
 });
 
 after(() => {

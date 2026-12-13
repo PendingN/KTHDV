@@ -10,7 +10,13 @@ const PORTAL = process.argv.includes("--portal");
 const PORT = Number(PORTAL ? process.env.FRONTEND_PORT || 3000 : process.env.ADMIN_PORT || 8090);
 const HOST = process.env.HOST || "127.0.0.1";
 const SERVICES = ["identity", "ledger", "planning", "recurring", "fx", "reporting"];
-const MAX_BODY = 3 * 1024 * 1024; // đủ cho ảnh chụp màn hình xác thực
+const STATIC_SCRIPTS = {
+  "/vendor/html2canvas.min.js": ["vendor", "html2canvas.min.js"],
+  "/vendor/qrcode.js": ["vendor", "qrcode.js"],
+  "/vietqr.js": ["vietqr.js"],
+  "/statement.js": ["statement.js"],
+};
+const MAX_BODY = 9 * 1024 * 1024; // đủ cho tối đa 5 tệp chứng từ (~1 MB mỗi tệp) và ảnh xác thực
 
 function servicePort(name) {
   const index = SERVICES.indexOf(name);
@@ -113,9 +119,11 @@ const server = createServer(async (request, response) => {
     response.end();
     return;
   }
-  if (request.method === "GET" && url.pathname === "/vendor/html2canvas.min.js") {
+  // Chỉ phục vụ đúng các tệp script trong danh sách (không đọc đường dẫn tùy ý).
+  const asset = STATIC_SCRIPTS[url.pathname];
+  if (request.method === "GET" && asset) {
     response.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "max-age=86400" });
-    response.end(await readFile(path.join(ROOT, "vendor", "html2canvas.min.js")));
+    response.end(await readFile(path.join(ROOT, ...asset)));
     return;
   }
   const match = /^\/api\/([^/]+)(\/.*)?$/.exec(url.pathname);

@@ -158,6 +158,38 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+class _MockTelegram:
+    """Máy chủ giả của Telegram Bot API: ghi lại các tin nhắn Recurring gửi ra."""
+
+    def __init__(self) -> None:
+        self.messages: list[dict[str, Any]] = []
+        mock = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def do_POST(self):
+                size = int(self.headers.get("Content-Length") or 0)
+                mock.messages.append({"path": self.path, **json.loads(self.rfile.read(size) or b"{}")})
+                payload = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
 class _MockFxProvider:
     """Configurable local HTTP server simulating a third-party FX provider."""
 
@@ -414,6 +446,7 @@ def stack():
     tmp_path = Path(tempfile.mkdtemp(prefix="kthdv_e2e_") if keep_logs else tmp_dir.name)
     mysqld_proc: subprocess.Popen | None = None
     mock_fx: _MockFxProvider | None = None
+    mock_tg: _MockTelegram | None = None
     live_stack: _LiveStack | None = None
 
     try:
@@ -426,6 +459,7 @@ def stack():
         pub_path.write_text(pub_pem, encoding="utf-8")
 
         mock_fx = _MockFxProvider(effective_on=_today_hcm().isoformat())
+        mock_tg = _MockTelegram()
 
         urls = {name: f"http://127.0.0.1:{port_base + idx}" for idx, name in enumerate(NAMES)}
         env = {
@@ -450,6 +484,10 @@ def stack():
             "RECURRING_URL": urls["recurring"],
             "FX_URL": urls["fx"],
             "REPORTING_URL": urls["reporting"],
+            "TELEGRAM_BOT_TOKEN": "e2e-bot-token",
+            "TELEGRAM_API_URL": mock_tg.url,
+            "SMTP_HOST": "",
+            "INVOICE_AI": "off",  # không gọi AI thật trong kiểm thử
         }
 
         live_stack = _LiveStack(
@@ -480,6 +518,7 @@ def stack():
         for name in NAMES:
             live_stack.start_service(name)
 
+        live_stack.telegram = mock_tg
         yield live_stack
     finally:
         if live_stack is not None:
@@ -487,6 +526,8 @@ def stack():
                 live_stack.stop_service(name)
         if mock_fx is not None:
             mock_fx.stop()
+        if mock_tg is not None:
+            mock_tg.stop()
 
         if _mysql_ready(db_cfg):
             conn = _mysql_connect(db_cfg)
@@ -1175,3 +1216,217 @@ def test_reports_budget_warning_export_and_usd(stack: _LiveStack, staff) -> None
         q = f"start={today.isoformat()}&end={today.isoformat()}"
         assert client.get(f"{stack.urls['reporting']}/reports.csv?{q}", headers=acc).status_code == 404
         assert client.get(f"{stack.urls['recurring']}/suggestions", headers=acc).status_code == 404
+
+
+def _totp(secret: str, offset: int = 0) -> str:
+    """Mã 6 số theo RFC 6238 (bước 30 giây), như ứng dụng xác thực trên điện thoại."""
+    import base64
+    import hashlib
+    import hmac
+    import struct
+
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
+    digest = hmac.new(key, struct.pack(">Q", int(time.time() // 30) + offset), hashlib.sha1).digest()
+    start = digest[-1] & 0x0F
+    return f"{(struct.unpack('>I', digest[start:start + 4])[0] & 0x7FFFFFFF) % 1_000_000:06d}"
+
+
+def _deposit(client, stack, token, amount: str) -> dict:
+    bank = _fund(client, stack, token, "bank")
+    resp = client.post(f"{stack.urls['ledger']}/transactions", headers=_auth(token), json={
+        "fund_id": bank["id"], "category_id": _category(client, stack, token, "REVENUE"), "kind": "income",
+        "amount": amount, "occurred_on": _today_hcm().isoformat(), "note": "Nạp quỹ kiểm thử"})
+    assert resp.status_code == 201, resp.text
+    return bank
+
+
+def test_line_items_files_payee_reimburse_and_advance_debt(stack: _LiveStack, staff) -> None:
+    pid = os.getpid()
+    with _client() as client:
+        P, I = stack.urls["planning"], stack.urls["identity"]
+        emp = _auth(_ensure_staff(stack, f"nhieudong.{pid}@congty.test", "Nhan Vien Nhieu Dong", "employee", "KD"))
+        mgr = _auth(staff["manager"])
+        acc = _auth(_ensure_staff(stack, f"acc4.{pid}@congty.test", "Ke Toan Bon", "accountant", "KT"))
+        bank = _deposit(client, stack, staff["accountant"], "50000000")
+        pdf = "data:application/pdf;base64,JVBERi0xLjQ="
+
+        # Tài khoản ngân hàng lưu ở Identity để điền sẵn người nhận tiền.
+        account = {"bank_bin": "970436", "account_no": "0011001234567", "account_name": "NGUYEN VAN AN"}
+        assert client.put(f"{I}/me/bank-account", headers=emp, json=account).status_code == 200
+        assert client.get(f"{I}/me/bank-account", headers=emp).json()["account_no"] == "0011001234567"
+
+        body = {"kind": "travel", "content": "Công tác Hà Nội tháng 12", "password": "Passw0rd123!", "payee": account,
+                "items": [{"description": "Vé máy bay", "quantity": 2, "unit_price": "1500000"},
+                          {"description": "Khách sạn 2 đêm", "quantity": 2, "unit_price": "900000"}],
+                "attachments": [{"name": "ve.png", "data": PNG}, {"name": "hoadon.pdf", "data": pdf}]}
+        bad = client.post(f"{P}/requests", headers=emp, json={**body, "amount": "100"})
+        assert bad.status_code == 422 and "không khớp" in bad.json()["detail"]
+        assert client.post(f"{P}/requests", headers=emp, json={**body, "attachments": [PNG] * 6}).status_code == 422
+        created = client.post(f"{P}/requests", headers=emp, json=body)
+        assert created.status_code == 201, created.text
+        rid = created.json()["id"]
+        assert int(created.json()["amount_minor"]) == 4800000 and created.json()["has_attachment"] == 2
+        assert created.json()["request_type"] == "advance" and created.json()["payee_account"] == "0011001234567"
+
+        detail = client.get(f"{P}/requests/{rid}", headers=mgr).json()
+        assert [int(i["amount_minor"]) for i in detail["items"]] == [3000000, 1800000]
+        assert [f["name"] for f in detail["files"]] == ["ve.png", "hoadon.pdf"] and "file" not in detail["files"][0]
+        second = client.get(f"{P}/requests/{rid}/files/{detail['files'][1]['id']}", headers=mgr).json()
+        assert second["file"] == pdf and second["mime"] == "application/pdf"
+        assert client.get(f"{P}/requests/{rid}/attachment", headers=mgr).json()["file"] == PNG  # API cũ vẫn chạy
+        assert client.get(f"{P}/requests/{rid}/files/{detail['files'][0]['id']}", headers=_auth(staff["other_manager"])).status_code == 403
+
+        assert client.post(f"{P}/requests/{rid}/approve", headers=mgr, json={"password": "Passw0rd123!"}).json()["status"] == "approved"
+        paid = client.post(f"{P}/requests/{rid}/pay", headers=acc, json={"fund_id": bank["id"], "password": "Passw0rd123!"})
+        assert paid.status_code == 200 and paid.json()["status"] == "paid", paid.text
+
+        # Công nợ tạm ứng: người gửi thấy khoản của mình, kế toán thấy theo từng người.
+        mine = client.get(f"{P}/advances", headers=emp).json()
+        assert [x["id"] for x in mine["items"]] == [rid] and mine["total_minor"] == 4800000
+        everyone = client.get(f"{P}/advances", headers=acc).json()
+        assert any(p["requester_name"] == "Nhan Vien Nhieu Dong" and p["count"] == 1 for p in everyone["by_person"])
+        # Đơn tiếp theo của người còn nợ tạm ứng: người duyệt được nhắc.
+        nxt = client.post(f"{P}/requests", headers=emp, json=_request_body(content="Mua mực in phòng KD lần hai"))
+        warn = next(c for c in client.get(f"{P}/requests/{nxt.json()['id']}", headers=mgr).json()["checks"] if c["label"].startswith("Tạm ứng"))
+        assert warn["ok"] is False and f"DN-{rid}" in warn["detail"]
+
+        # Quyết toán theo từng dòng: vé máy bay thực chi 2,7 triệu, khách sạn giữ nguyên.
+        assert client.post(f"{P}/requests/{rid}/settle", headers=acc, json={"password": "Passw0rd123!", "actual_amount": "1", "items": []}).status_code == 422
+        done = client.post(f"{P}/requests/{rid}/settle", headers=acc, json={"password": "Passw0rd123!", "items": [{"line_no": 1, "actual_amount": "2700000"}]})
+        assert done.status_code == 200, done.text
+        assert done.json()["status"] == "settled" and int(done.json()["actual_minor"]) == 4500000
+        lines = client.get(f"{P}/requests/{rid}", headers=emp).json()["items"]
+        assert [int(i["actual_minor"]) for i in lines] == [2700000, 1800000]
+        assert client.get(f"{P}/advances", headers=emp).json()["items"] == []
+
+        # Thanh toán hoàn chi: bắt buộc có chứng từ, chi xong là quyết toán luôn.
+        reimburse = _request_body(content="Hoàn tiền mua văn phòng phẩm", amount="350000", type="reimburse")
+        assert client.post(f"{P}/requests", headers=emp, json=reimburse).status_code == 422
+        rb = client.post(f"{P}/requests", headers=emp, json={**reimburse, "attachments": [PNG]}).json()
+        assert rb["type_label"] == "Thanh toán hoàn chi"
+        client.post(f"{P}/requests/{rb['id']}/approve", headers=mgr, json={"password": "Passw0rd123!"})
+        rb_paid = client.post(f"{P}/requests/{rb['id']}/pay", headers=acc, json={"fund_id": bank["id"], "password": "Passw0rd123!"}).json()
+        assert rb_paid["status"] == "settled" and int(rb_paid["actual_minor"]) == 350000
+        events = [e["action"] for e in client.get(f"{P}/requests/{rb['id']}", headers=emp).json()["events"]]
+        assert events == ["submit", "approve", "pay", "settle"]
+
+
+def test_two_factor_for_large_payments_and_budget_changes(stack: _LiveStack, staff) -> None:
+    pid = os.getpid()
+    today = _today_hcm()
+    with _client() as client:
+        P, I = stack.urls["planning"], stack.urls["identity"]
+        emp, mgr, director = _auth(staff["employee2"]), _auth(staff["manager"]), _auth(staff["director"])
+        acc = _auth(_ensure_staff(stack, f"acc2fa.{pid}@congty.test", "Ke Toan Hai Lop", "accountant", "KT"))
+        bank = _deposit(client, stack, staff["accountant"], "200000000")
+        assert client.get(f"{P}/policy", headers=emp).json()["otp_min"] == 50000000
+
+        big = client.post(f"{P}/requests", headers=emp, json=_request_body(content="Mua máy chủ cho văn phòng", amount="60000000")).json()
+        for approver in (director, _auth(staff["chief"])):
+            assert client.post(f"{P}/requests/{big['id']}/approve", headers=approver, json={"password": "Passw0rd123!"}).status_code == 200
+        pay = {"fund_id": bank["id"], "password": "Passw0rd123!"}
+        not_enrolled = client.post(f"{P}/requests/{big['id']}/pay", headers=acc, json=pay)
+        assert not_enrolled.status_code == 403 and "2 lớp" in not_enrolled.json()["detail"]
+
+        # Bật xác thực 2 lớp: cần mật khẩu, rồi nhập đúng mã từ ứng dụng.
+        assert client.post(f"{I}/me/totp/setup", headers=acc, json={"password": "sai"}).status_code in (401, 422)
+        setup = client.post(f"{I}/me/totp/setup", headers=acc, json={"password": "Passw0rd123!"}).json()
+        assert setup["uri"].startswith("otpauth://totp/Finova")
+        assert client.post(f"{I}/me/totp/enable", headers=acc, json={"code": "000000" if _totp(setup["secret"]) != "000000" else "111111"}).status_code == 422
+        assert client.post(f"{I}/me/totp/enable", headers=acc, json={"code": _totp(setup["secret"])}).json()["totp_enabled"] is True
+
+        assert client.post(f"{P}/requests/{big['id']}/pay", headers=acc, json=pay).status_code == 422
+        assert client.post(f"{P}/requests/{big['id']}/pay", headers=acc, json={**pay, "otp": "12"}).status_code == 422
+        ok = client.post(f"{P}/requests/{big['id']}/pay", headers=acc, json={**pay, "otp": _totp(setup["secret"], 1)})
+        assert ok.status_code == 200 and ok.json()["status"] == "paid", ok.text
+        # Khoản nhỏ vẫn chỉ cần mật khẩu.
+        small = client.post(f"{P}/requests", headers=emp, json=_request_body(content="Mua giấy in cho phòng", amount="200000")).json()
+        client.post(f"{P}/requests/{small['id']}/approve", headers=mgr, json={"password": "Passw0rd123!"})
+        assert client.post(f"{P}/requests/{small['id']}/pay", headers=acc, json=pay).status_code == 200
+
+        # Điều chỉnh ngân sách: trưởng phòng đề nghị, giám đốc duyệt, hạn mức đổi theo.
+        kd = _department_id(stack, "KD")
+        def budget(name, limit, code):
+            resp = client.post(f"{P}/budgets", headers=_auth(staff["accountant"]), json={
+                "name": name, "department_id": kd, "category_id": _category(client, stack, staff["accountant"], code),
+                "limit_amount": limit, "start_on": today.isoformat(), "end_on": (today + timedelta(days=30)).isoformat()})
+            assert resp.status_code == 201, resp.text
+            return resp.json()["id"]
+        target, source = budget(f"Tiếp khách KD {pid}", "10000000", "ENTERTAIN"), budget(f"Khác KD {pid}", "3000000", "OTHER_EXPENSE")
+        change = {"kind": "increase", "budget_id": target, "amount": "5000000", "reason": "Hội chợ cuối năm cần tiếp khách", "password": "Passw0rd123!"}
+        assert client.post(f"{P}/budget-changes", headers=emp, json=change).status_code == 403
+        assert client.post(f"{P}/budget-changes", headers=_auth(staff["other_manager"]), json=change).status_code == 403
+        inc = client.post(f"{P}/budget-changes", headers=mgr, json=change)
+        assert inc.status_code == 201, inc.text
+        assert client.post(f"{P}/budget-changes/{inc.json()['id']}/approve", headers=mgr, json={"password": "Passw0rd123!"}).status_code == 403
+        listed = client.get(f"{P}/budget-changes?status=pending", headers=director).json()
+        assert any(c["id"] == inc.json()["id"] and c["can_decide"] for c in listed)
+        approved = client.post(f"{P}/budget-changes/{inc.json()['id']}/approve", headers=director, json={"password": "Passw0rd123!"})
+        assert approved.status_code == 200 and approved.json()["status"] == "approved", approved.text
+        assert client.post(f"{P}/budget-changes/{inc.json()['id']}/approve", headers=director, json={"password": "Passw0rd123!"}).status_code == 409
+        limits = {b["id"]: int(b["limit_minor"]) for b in client.get(f"{P}/budgets", headers=mgr).json()}
+        assert limits[target] == 15000000
+        # Chuyển vượt số còn lại của ngân sách nguồn bị chặn khi duyệt; chuyển vừa đủ thì hai bên đổi đúng.
+        too_much = client.post(f"{P}/budget-changes", headers=mgr, json={**change, "kind": "transfer", "from_budget_id": source, "amount": "4000000"}).json()
+        assert client.post(f"{P}/budget-changes/{too_much['id']}/approve", headers=director, json={"password": "Passw0rd123!"}).status_code == 409
+        assert client.post(f"{P}/budget-changes/{too_much['id']}/reject", headers=director, json={"password": "Passw0rd123!"}).status_code == 422
+        assert client.post(f"{P}/budget-changes/{too_much['id']}/reject", headers=director, json={"comment": "Vượt số còn lại", "password": "Passw0rd123!"}).json()["status"] == "rejected"
+        moved = client.post(f"{P}/budget-changes", headers=mgr, json={**change, "kind": "transfer", "from_budget_id": source, "amount": "3000000"}).json()
+        assert client.post(f"{P}/budget-changes/{moved['id']}/approve", headers=director, json={"password": "Passw0rd123!"}).status_code == 200
+        limits = {b["id"]: int(b["limit_minor"]) for b in client.get(f"{P}/budgets", headers=mgr).json()}
+        assert (limits[target], limits[source]) == (18000000, 0)
+        notes = client.get(f"{stack.urls['recurring']}/notifications", headers=mgr).json()
+        assert any("điều chỉnh ngân sách" in n["message"] for n in notes)
+
+
+def test_outbound_notifications_reconciliation_and_forecast(stack: _LiveStack, staff) -> None:
+    pid = os.getpid()
+    today = _today_hcm().isoformat()
+    with _client() as client:
+        R, L = stack.urls["recurring"], stack.urls["ledger"]
+        who = _ensure_staff(stack, f"telegram.{pid}@congty.test", "Nhan Tin Telegram", "employee", "KD")
+        me = client.get(f"{R}/auth/me", headers=_auth(who)).json()
+
+        # Cài kênh nhận: máy chủ có bot Telegram, chưa có SMTP.
+        settings_now = client.get(f"{R}/notify-settings", headers=_auth(who)).json()
+        assert settings_now["ready"] == {"email": False, "telegram": True} and settings_now["email"] == me["email"]
+        assert client.put(f"{R}/notify-settings", headers=_auth(who), json={"email_enabled": True, "email": "khong-hop-le"}).status_code == 422
+        assert client.put(f"{R}/notify-settings", headers=_auth(who), json={"email_enabled": False, "telegram_chat_id": "abc"}).status_code == 422
+        assert client.put(f"{R}/notify-settings", headers=_auth(who), json={"email_enabled": False, "telegram_chat_id": "987654321"}).json() == {"saved": True}
+        assert client.post(f"{R}/notify-settings/test", headers=_auth(who)).json() == {"telegram": "sent"}
+
+        internal = {"X-Service-Key": stack.internal_key}
+        note = {"user_id": me["id"], "message": f"DN-999 chờ bạn xử lý {pid}", "dedup_key": f"e2e-tg-{pid}"}
+        assert client.post(f"{R}/internal/notifications", headers=internal, json=note).json()["created"] is True
+        assert client.post(f"{R}/internal/notifications", headers=internal, json=note).json()["created"] is False
+        client.post(f"{R}/internal/reminders/check", headers=internal)
+        deadline = time.time() + 5
+        while time.time() < deadline and not any(note["message"] in m.get("text", "") for m in stack.telegram.messages):
+            time.sleep(0.1)
+        sent = [m for m in stack.telegram.messages if note["message"] in m.get("text", "")]
+        assert len(sent) == 1 and sent[0]["chat_id"] == "987654321" and sent[0]["path"] == "/bote2e-bot-token/sendMessage"
+
+        # Đối soát sao kê: dòng khớp số tiền, ngày và mã DN tự ghép; nhập lại cùng file không tạo trùng.
+        acc = _auth(staff["accountant"])
+        bank = _deposit(client, stack, staff["accountant"], f"7{pid % 1000:03d}123")
+        tx_amount = int(f"7{pid % 1000:03d}123")
+        lines = [{"on": today, "amount": str(tx_amount), "description": "KH chuyen tien hop dong", "ref": "FT001"},
+                 {"on": today, "amount": "-15000", "description": "Phi SMS banking", "ref": "FT002"}]
+        imported = client.post(f"{L}/statements/import", headers=acc, json={"fund_id": bank["id"], "lines": lines})
+        assert imported.status_code == 201, imported.text
+        assert imported.json() == {"imported": 2, "duplicates": 0, "matched": 1}
+        assert client.post(f"{L}/statements/import", headers=acc, json={"fund_id": bank["id"], "lines": lines}).json()["duplicates"] == 2
+        assert client.post(f"{L}/statements/import", headers=_auth(staff["employee"]), json={"fund_id": bank["id"], "lines": lines}).status_code == 403
+        view = client.get(f"{L}/statements?fund_id={bank['id']}&start={today}&end={today}", headers=acc).json()
+        fee = next(x for x in view["lines"] if x["bank_ref"] == "FT002")
+        assert fee["transaction_id"] is None and view["summary"]["unmatched_lines"] >= 1
+
+        # Dự báo dòng tiền: chỉ bộ phận tài chính, 30/60/90 ngày, chia theo tuần.
+        rep = stack.urls["reporting"]
+        assert client.get(f"{rep}/forecast?days=30", headers=_auth(staff["employee"])).status_code == 403
+        assert client.get(f"{rep}/forecast?days=45", headers=acc).status_code == 422
+        fc = client.get(f"{rep}/forecast?days=60&income=0", headers=acc)
+        assert fc.status_code == 200, fc.text
+        data = fc.json()
+        assert data["days"] == 60 and len(data["buckets"]) == 9 and data["sources_failed"] == []
+        assert data["closing_minor"] == data["opening_minor"] - data["outflow_minor"]

@@ -27,6 +27,12 @@
       "method": "GET",
       "path": "/compare?start=2026-12-01&end=2026-12-31&previous_start=2026-11-01&previous_end=2026-11-30",
       "body": null
+    },
+    {
+      "label": "Dự báo dòng tiền 30 ngày",
+      "method": "GET",
+      "path": "/forecast?days=30",
+      "body": null
     }
   ]
 }

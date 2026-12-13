@@ -22,7 +22,13 @@ import {
   allow,
   FINANCE_ROLES,
 } from '../common.js';
+import { pathToFileURL } from 'node:url';
 import { usage } from './usage.js';
+import {
+  REQUEST_TYPES, MAX_ITEMS, MAX_FILES, otpMin, itemsOf, filesOf, payeeOf, typeOf, saveExtras, loadExtras, settleLines,
+  advances, extraChecks, budgetChangeRoutes, forecastData,
+} from './extras.js';
+import { aiEnabled, readInvoice, allowRead } from './invoice.js';
 
 export const POLICY = { currency: 'VND' };
 // Đơn đứng ở một bước quá số ngày này thì coi là quá hạn: nhắc lại người cần xử lý, giám đốc thấy để duyệt thay.
@@ -88,7 +94,11 @@ const vnd = (minor) => Number(minor).toLocaleString('vi-VN') + ' ₫';
 
 // Kiểm tra đơn: 3 ô bắt buộc (loại, nội dung, số tiền), ảnh chứng từ không bắt buộc.
 export function requestValues(body) {
-  fields(body, ['kind', 'content', 'amount', 'currency', 'attachment', 'attachment_name', 'password', 'evidence'], ['kind', 'content', 'amount', 'password']);
+  fields(
+    body,
+    ['kind', 'content', 'amount', 'currency', 'attachment', 'attachment_name', 'attachments', 'items', 'payee', 'type', 'password', 'evidence'],
+    ['kind', 'content', 'password'],
+  );
   // Đơn công tác nước ngoài có thể nhập bằng USD; máy chủ tự quy ra VND theo tỷ giá của FX.
   const unit = body.currency ?? 'VND';
   requireThat(REQUEST_CURRENCIES.includes(unit), 'Chỉ nhận đơn bằng VND hoặc USD');
@@ -96,22 +106,26 @@ export function requestValues(body) {
   const content = text(body.content, 300);
   requireThat(content.length >= 5, 'Nội dung cần ghi rõ (ít nhất 5 ký tự)');
   // Sổ sách công ty chỉ dùng VND; số USD (đơn vị cent) chỉ để quy đổi, không đi vào Ledger.
+  // Đơn nhiều dòng: tổng tiền bằng tổng các dòng (chỉ VND); nhập kèm amount thì phải khớp.
+  const items = itemsOf(body.items);
+  requireThat(!items || unit === 'VND', 'Đơn nhiều dòng chỉ nhập bằng VND');
+  requireThat(items || (body.amount !== undefined && body.amount !== null && body.amount !== ''), 'Nhập số tiền hoặc các dòng chi tiết');
   let amount;
-  if (unit === 'USD') {
+  if (items) {
+    amount = items.reduce((sum, item) => sum + item.amount, 0);
+    requireThat(Number.isSafeInteger(amount), 'Tổng tiền quá lớn');
+    requireThat(body.amount == null || body.amount === '' || money(body.amount, 'VND') === amount, 'Số tiền không khớp tổng các dòng');
+  } else if (unit === 'USD') {
     const m = /^(0|[1-9]\d{0,8})(?:\.(\d{1,2}))?$/.exec(String(body.amount).trim());
     requireThat(m, 'Số tiền USD không hợp lệ (ví dụ 1200 hoặc 1200.50)');
     amount = Number(m[1]) * 100 + Number((m[2] || '').padEnd(2, '0'));
   } else amount = money(body.amount, 'VND');
   requireThat(amount > 0, 'Số tiền phải lớn hơn 0');
-  let attachment = null;
-  if (body.attachment !== undefined && body.attachment !== null && body.attachment !== '') {
-    requireThat(
-      typeof body.attachment === 'string' && /^data:(image\/(jpeg|png|webp)|application\/pdf);base64,[A-Za-z0-9+/=]+$/.test(body.attachment) && body.attachment.length <= 1500000,
-      'Tệp đính kèm phải là ảnh JPG/PNG/WEBP hoặc PDF, tối đa khoảng 1 MB',
-    );
-    attachment = { data: body.attachment, name: body.attachment_name ? text(body.attachment_name, 120) : 'chung-tu' };
-  }
-  return { kind: body.kind, content, amount, currency: unit, attachment };
+  const files = filesOf(body);
+  const type = typeOf(body.type);
+  // Thanh toán hoàn chi: nhân viên đã tự chi, phải có hóa đơn/chứng từ để kế toán chi trả một lần là xong.
+  requireThat(type === 'advance' || files.length, 'Đơn thanh toán hoàn chi cần kèm hóa đơn/chứng từ');
+  return { kind: body.kind, content, amount, currency: unit, files, items, payee: payeeOf(body.payee), type };
 }
 export const REQUEST_CURRENCIES = ['VND', 'USD'];
 // Số tiền ngoại tệ (đơn vị nhỏ nhất, 2 số lẻ) thành chuỗi thập phân để gửi FX.
@@ -171,10 +185,16 @@ function canView(request, user) {
 }
 
 // Xác thực lại mật khẩu cho mỗi thao tác. Sai mật khẩu trả 422 (không phải 401) để giao diện không đăng xuất.
-export async function verifyPassword(user, password) {
+// Khoản chi lớn (requireOtp) cần thêm mã 6 số từ ứng dụng xác thực.
+export async function verifyPassword(user, password, otp = undefined, requireOtp = false) {
   requireThat(typeof password === 'string' && password.length > 0 && password.length <= 128, 'Nhập mật khẩu để xác thực thao tác');
+  requireThat(otp == null || (typeof otp === 'string' && /^\d{6}$/.test(otp)), 'Mã xác thực gồm 6 chữ số');
   try {
-    await peer('identity', 'POST', '/internal/verify-password', undefined, { user_id: user.id, password });
+    await peer('identity', 'POST', '/internal/verify-password', undefined, {
+      user_id: user.id,
+      password,
+      ...(requireOtp ? { require_otp: true, otp: otp ?? null } : {}),
+    });
   } catch (error) {
     if (error.status === 401) requireThat(false, 'Mật khẩu xác thực không đúng', 422);
     throw error;
@@ -259,8 +279,9 @@ async function announce(request, actorName) {
 const SELECT_REQUEST =
   'SELECT r.*,s.source,s.reason AS auto_reason,s.subscription_id,s.due_on AS auto_due_on,s.period AS auto_period,s.category_id AS auto_category_id,' +
   'p.approver_level,p.need_chief,p.rule_min_minor,a.user_id AS assignee_id,a.user_name AS assignee_name,a.claimed_at,' +
-  'f.currency AS fx_currency,f.amount_minor AS fx_amount_minor,f.rate AS fx_rate,f.effective_on AS fx_effective_on' +
-  ' FROM requests r LEFT JOIN request_sources s ON s.request_id=r.id LEFT JOIN request_policy p ON p.request_id=r.id' +
+  'f.currency AS fx_currency,f.amount_minor AS fx_amount_minor,f.rate AS fx_rate,f.effective_on AS fx_effective_on,' +
+  "COALESCE(t.type,'advance') AS request_type,py.bank_bin AS payee_bin,py.account_no AS payee_account,py.account_name AS payee_name" +
+  ' FROM requests r LEFT JOIN request_types t ON t.request_id=r.id LEFT JOIN request_payees py ON py.request_id=r.id LEFT JOIN request_sources s ON s.request_id=r.id LEFT JOIN request_policy p ON p.request_id=r.id' +
   ' LEFT JOIN request_assignments a ON a.request_id=r.id LEFT JOIN request_fx f ON f.request_id=r.id';
 // Tạo đơn mới kèm kế hoạch ký (lưu riêng để đổi quy tắc sau này không ảnh hưởng đơn cũ).
 async function insertRequest(db, values, plan) {
@@ -364,6 +385,7 @@ async function checks(pool, request) {
         (LEVELS[request.approver_level] ? LEVELS[request.approver_level] + ' duyệt' : 'không cần người duyệt') +
         (Number(request.need_chief) ? ', kế toán trưởng ký' : ''),
     });
+  result.push(...(await extraChecks(pool, request)));
   return result;
 }
 
@@ -612,6 +634,7 @@ const withLabel = (r) => ({
   auto: r.source === 'auto',
   status_label: STATUS[r.status],
   kind_label: r.source === 'auto' ? 'Chi phí định kỳ' : KINDS[r.kind]?.label || r.kind,
+  type_label: REQUEST_TYPES[r.request_type] || REQUEST_TYPES.advance,
 });
 
 // Recurring gọi khi một khoản chi định kỳ sắp đến hạn: tạo đơn đi qua đúng luồng duyệt như đơn nhân viên gửi.
@@ -660,7 +683,18 @@ async function createAuto(pool, body) {
 
 export async function handler({ route, method, body, user, pool, url, client = {} }) {
   if (route === '/policy' && method === 'GET')
-    return { ...POLICY, rules: await loadRules(pool), levels: LEVELS, statuses: STATUS, kinds: Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [k, v.label])) };
+    return {
+      ...POLICY,
+      rules: await loadRules(pool),
+      levels: LEVELS,
+      statuses: STATUS,
+      kinds: Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [k, v.label])),
+      types: REQUEST_TYPES,
+      max_items: MAX_ITEMS,
+      max_files: MAX_FILES,
+      otp_min: otpMin(),
+      ai_enabled: await aiEnabled(),
+    };
 
   // ---- Quy tắc duyệt theo mức tiền (chỉ admin sửa) ----
   if (route === '/approval-rules' && method === 'GET') return loadRules(pool);
@@ -752,20 +786,37 @@ export async function handler({ route, method, body, user, pool, url, client = {
     const vndAmount = fx ? fx.amount_minor : v.amount;
     const created = await transaction(pool, async (db) => {
       const routed = await routePlan(planFor(await loadRules(db), user.role, vndAmount), user.department_id);
-      const row = await insertRequest(db, [user.id, user.name || user.email, user.role, user.department_id, v.kind, v.content, vndAmount, 'VND', v.attachment ? 1 : 0], routed.plan);
+      const row = await insertRequest(db, [user.id, user.name || user.email, user.role, user.department_id, v.kind, v.content, vndAmount, 'VND', v.files.length], routed.plan);
       if (fx)
         await query(db, 'INSERT INTO request_fx(request_id,currency,amount_minor,rate,effective_on) VALUES(?,?,?,?,?)', [
           row.insertId, v.currency, v.amount, fx.rate, fx.effective_on,
         ]);
-      if (v.attachment) await query(db, 'INSERT INTO request_attachments(request_id,name,file) VALUES(?,?,?)', [row.insertId, v.attachment.name, v.attachment.data]);
+      await saveExtras(db, row.insertId, v);
       await logEvent(db, row.insertId, user, 'submit', routed.note, client, image);
       return loadRequest(db, row.insertId);
     });
     await announce(created);
     await warnBudget(pool, created);
+    if (v.files.length) scanInvoices(pool, created.id).catch(() => {}); // đọc hóa đơn chạy nền, không chờ
     return { status: 201, data: withLabel(created) };
   }
   if (route === '/requests/export' && method === 'GET') return exportRequests(pool, user, url.searchParams);
+  if (route === '/requests/forecast' && method === 'GET') return forecastData(pool, user);
+  if (route === '/advances' && method === 'GET') return advances(pool, user);
+  if (route.startsWith('/budget-changes')) {
+    const result = await budgetChangeRoutes({ route, method, body, user, pool, url }, { verifyPassword, notify, contacts });
+    if (result !== undefined) return result;
+  }
+  if (route === '/invoices/read' && method === 'POST') {
+    // Đọc thử hóa đơn để điền sẵn đơn (chưa lưu gì).
+    fields(body, ['file', 'name'], ['file']);
+    requireThat(allowRead(user.id), 'Đã đọc quá nhiều hóa đơn trong một giờ, thử lại sau', 429);
+    try {
+      return await readInvoice(body.file);
+    } catch (error) {
+      requireThat(false, error.message, error.status || 502);
+    }
+  }
   if (route === '/requests' && method === 'GET') {
     const scope = url.searchParams.get('scope') || 'mine';
     if (scope === 'all' && url.searchParams.has('page')) {
@@ -782,12 +833,12 @@ export async function handler({ route, method, body, user, pool, url, client = {
   if (route === '/internal/requests/remind' && method === 'POST') return remindStale(pool);
   if (route === '/requests/bulk' && method === 'POST') {
     // Duyệt hoặc chi nhiều đơn một lần: nhập mật khẩu một lần, từng đơn vẫn được kiểm tra và ghi nhật ký riêng.
-    fields(body, ['action', 'ids', 'fund_id', 'comment', 'password', 'evidence'], ['action', 'ids', 'password']);
     requireThat(['approve', 'pay'].includes(body.action), 'Chỉ duyệt hoặc chi nhiều đơn một lần');
     requireThat(Array.isArray(body.ids) && body.ids.length >= 1 && body.ids.length <= 50, 'Chọn từ 1 đến 50 đơn');
+    fields(body, ['action', 'ids', 'fund_id', 'comment', 'password', 'evidence', 'otp'], ['action', 'ids', 'password']);
     const ids = [...new Set(body.ids.map((x) => integer(Number(x))))];
     const image = evidence(body.evidence);
-    await verifyPassword(user, body.password);
+    await verifyPassword(user, body.password, body.otp, body.action === 'pay' && (await largestOpen(pool, ids)) >= otpMin());
     const done = [],
       failed = [];
     for (const id of ids) {
@@ -846,6 +897,7 @@ export async function handler({ route, method, body, user, pool, url, client = {
         can_cancel: canCancel(request, user),
         waiting_on: await waitingOn(request),
         events,
+        ...(await loadExtras(pool, request.id)),
         previous: previous.map(withLabel),
         checks: approver ? await checks(pool, request) : [],
       },
@@ -855,8 +907,17 @@ export async function handler({ route, method, body, user, pool, url, client = {
   if (match && method === 'GET') {
     const request = await loadRequest(pool, integer(Number(match[1])));
     requireThat(canView(request, user), 'Không có quyền xem chứng từ này', 403);
-    const rows = await query(pool, 'SELECT name,file FROM request_attachments WHERE request_id=?', [request.id]);
+    let rows = await query(pool, 'SELECT name,file FROM request_attachments WHERE request_id=?', [request.id]);
+    if (!rows.length) rows = await query(pool, 'SELECT name,file FROM request_files WHERE request_id=? ORDER BY id LIMIT 1', [request.id]);
     requireThat(rows.length, 'Đề nghị không có tệp đính kèm', 404);
+    return { status: 200, data: rows[0] };
+  }
+  match = /^\/requests\/([1-9]\d*)\/files\/([1-9]\d*)$/.exec(route);
+  if (match && method === 'GET') {
+    const request = await loadRequest(pool, integer(Number(match[1])));
+    requireThat(canView(request, user), 'Không có quyền xem chứng từ này', 403);
+    const rows = await query(pool, 'SELECT id,name,mime,file FROM request_files WHERE request_id=? AND id=?', [request.id, integer(Number(match[2]))]);
+    requireThat(rows.length, 'Không tìm thấy tệp', 404);
     return { status: 200, data: rows[0] };
   }
   match = /^\/request-events\/([1-9]\d*)\/screenshot$/.exec(route);
@@ -870,14 +931,45 @@ export async function handler({ route, method, body, user, pool, url, client = {
   if (match && method === 'POST') {
     const id = integer(Number(match[1])),
       action = match[2];
-    const allowed = { approve: ['comment'], reject: ['comment'], cancel: ['comment'], pay: ['fund_id'], settle: ['actual_amount', 'note'] }[action];
-    const required = { reject: ['comment'], pay: ['fund_id'], settle: ['actual_amount'] }[action] || [];
+    const allowed = { approve: ['comment'], reject: ['comment'], cancel: ['comment'], pay: ['fund_id', 'otp'], settle: ['actual_amount', 'items', 'note'] }[action];
+    const required = { reject: ['comment'], pay: ['fund_id'] }[action] || [];
     fields(body, [...allowed, 'password', 'evidence'], [...required, 'password']);
+    if (action === 'settle') requireThat((body.actual_amount != null) !== (body.items != null), 'Nhập tổng số thực chi hoặc số thực chi từng dòng');
     const image = evidence(body.evidence);
-    await verifyPassword(user, body.password);
+    await verifyPassword(user, body.password, body.otp, action === 'pay' && (await largestOpen(pool, [id])) >= otpMin());
     const request = await act(pool, user, id, action, body, client, image);
     // Bọc trong data vì bản ghi có cột "status" trùng tên với mã HTTP của khung phản hồi.
     return { status: 200, data: withLabel(request) };
+  }
+}
+
+// Số tiền lớn nhất trong các đơn sắp chi (để biết có cần mã 2 lớp không).
+async function largestOpen(pool, ids) {
+  if (!ids.length) return 0;
+  const rows = await query(pool, `SELECT MAX(amount_minor) AS m FROM requests WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+  return Number(rows[0]?.m || 0);
+}
+// Đọc hóa đơn của một đơn vừa gửi bằng AI và lưu kết quả để người duyệt đối chiếu.
+async function scanInvoices(pool, requestId) {
+  if (!(await aiEnabled())) return;
+  const files = await query(
+    pool,
+    'SELECT f.id,f.file FROM request_files f LEFT JOIN request_invoice_reads x ON x.file_id=f.id WHERE f.request_id=? AND x.file_id IS NULL ORDER BY f.id',
+    [requestId],
+  );
+  for (const f of files) {
+    try {
+      const r = await readInvoice(f.file);
+      await query(
+        pool,
+        "INSERT IGNORE INTO request_invoice_reads(file_id,request_id,status,vendor,tax_code,invoice_no,invoice_date,currency,total_minor,confidence,lines_json,created_at) VALUES(?,?,'ok',?,?,?,?,?,?,?,?,NOW())",
+        [f.id, requestId, r.vendor, r.tax_code, r.invoice_no, r.invoice_date || null, r.currency, r.is_invoice ? r.total : null, r.confidence, JSON.stringify(r.lines)],
+      );
+    } catch (error) {
+      await query(pool, "INSERT IGNORE INTO request_invoice_reads(file_id,request_id,status,error,created_at) VALUES(?,?,'failed',?,NOW())", [
+        f.id, requestId, String(error.message || error).slice(0, 300),
+      ]);
+    }
   }
 }
 
@@ -959,16 +1051,29 @@ async function act(pool, user, id, action, body, client, image) {
           },
           `req-${id}-pay`,
         );
-        await query(db, "UPDATE requests SET status='paid',fund_id=?,pay_tx_id=?,updated_at=NOW() WHERE id=?", [fund, result.id, id]);
         // Người chi trở thành người phụ trách quyết toán đơn này.
         await query(db, 'REPLACE INTO request_assignments(request_id,user_id,user_name,claimed_at) VALUES(?,?,?,NOW())', [id, user.id, user.name || user.email]);
-        await log(db, 'pay', `Phiếu chi #${result.id}`);
+        const payee = r.payee_account ? ` cho TK ${r.payee_account} (${r.payee_name})` : '';
+        if (r.request_type === 'reimburse') {
+          // Thanh toán hoàn chi: chứng từ đã có từ lúc gửi, chi xong là quyết toán luôn.
+          await query(db, "UPDATE requests SET status='settled',fund_id=?,pay_tx_id=?,actual_minor=amount_minor,settle_tx_id=?,updated_at=NOW() WHERE id=?", [fund, result.id, result.id, id]);
+          await query(db, 'UPDATE request_items SET actual_minor=amount_minor WHERE request_id=?', [id]);
+          await log(db, 'pay', `Phiếu chi #${result.id}${payee}`);
+          await log(db, 'settle', 'Thanh toán hoàn chi theo chứng từ đã nộp');
+        } else {
+          await query(db, "UPDATE requests SET status='paid',fund_id=?,pay_tx_id=?,updated_at=NOW() WHERE id=?", [fund, result.id, id]);
+          await log(db, 'pay', `Phiếu chi #${result.id}${payee}`);
+        }
       } else {
         allow(user, ['accountant', 'admin'], 'Chỉ kế toán quyết toán');
         requireThat(!isRequester(r, user), 'Không được tự quyết toán đề nghị của chính mình, nhờ kế toán khác', 403);
         if (r.status === 'settled') requireThat(false, await handledBy(db, r), 409);
         requireThat(r.status === 'paid', 'Đề nghị chưa được chi tiền', 409);
-        const actual = money(body.actual_amount, 'VND');
+        let actual, lines = null;
+        if (body.items != null) {
+          const items = await query(db, 'SELECT line_no,amount_minor FROM request_items WHERE request_id=? ORDER BY line_no', [id]);
+          ({ lines, total: actual } = settleLines(items, body.items));
+        } else actual = money(body.actual_amount, 'VND');
         const note = body.note ? text(body.note, 300) : '';
         // Điều chỉnh phiếu chi về số thực chi theo chứng từ: chênh lệch tự vào/ra quỹ.
         const result = await peer(
@@ -990,6 +1095,7 @@ async function act(pool, user, id, action, body, client, image) {
         );
         const diff = BigInt(r.amount_minor) - BigInt(actual);
         await query(db, "UPDATE requests SET status='settled',actual_minor=?,settle_tx_id=?,updated_at=NOW() WHERE id=?", [actual, result.replacement.id, id]);
+        for (const [no, value] of lines || []) await query(db, 'UPDATE request_items SET actual_minor=? WHERE request_id=? AND line_no=?', [value, id, no]);
         await log(db, 'settle', [diff > 0n ? `Hoàn lại quỹ ${vnd(diff)}` : diff < 0n ? `Chi bổ sung ${vnd(-diff)}` : 'Thực chi bằng số đã chi', note].filter(Boolean).join('. '));
       }
       return loadRequest(db, id);
@@ -1033,6 +1139,7 @@ if (process.argv.includes('--self-test')) {
   assert.equal(a.amount, 35000000);
   assert.throws(() => autoValues({ source_key: 'x', subscription_id: 1, due_on: '2027-02-30', name: 'a', amount: '1', department_id: 2, reason: 'r' }));
   console.log('PASS: đơn xin kinh phí, luồng duyệt, đơn tự động');
-} else {
+} else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  // Chỉ chạy máy chủ khi gọi trực tiếp (node planning/main.js); kiểm thử import module thì không.
   await start('planning', handler);
 }
