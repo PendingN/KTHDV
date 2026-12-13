@@ -69,6 +69,7 @@ DEMO_PASSWORD = "Demo@1234"
 DEMO_USERS = (
     ("giamdoc@congty.vn", "Trần Minh Đức", "director", "BGD"),
     ("ketoan@congty.vn", "Lê Thu Hà", "accountant", "KT"),
+    ("ketoan2@congty.vn", "Đặng Thu Trang", "accountant", "KT"),
     ("ketoantruong@congty.vn", "Hoàng Minh Tâm", "chief", "KT"),
     ("truongphong.kd@congty.vn", "Phạm Quốc Huy", "manager", "KD"),
     ("nhanvien.kd@congty.vn", "Nguyễn Thị Lan", "employee", "KD"),
@@ -128,6 +129,34 @@ def seed_demo_recurring():
                             name, amount, due.isoformat(), due.day, categories[category], departments[code], accountant["id"] if accountant else 0))
 
 
+def seed_demo_extras():
+    """Tỷ giá USD/VND để nhập đơn công tác nước ngoài bằng USD, và ngân sách mua sắm quý này (chỉ thêm khi chưa có)."""
+    import datetime
+    today = datetime.date.today()
+    with database("fx") as db:
+        if not execute(db, "SELECT id FROM rates WHERE base='USD' AND quote='VND'").fetchone():
+            execute(db, "INSERT INTO rates(base,quote,rate,effective_on,source) VALUES('USD','VND',25400,%s,'Tỷ giá mẫu')",
+                    (datetime.date(today.year, 1, 1).isoformat(),))
+    with database("identity") as db:
+        departments = {row["code"]: row["id"] for row in execute(db, "SELECT id,code FROM departments").fetchall()}
+    with database("ledger") as db:
+        purchase = execute(db, "SELECT id FROM categories WHERE code='PURCHASE'").fetchone()
+    if not purchase:
+        return
+    quarter_start = datetime.date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
+    next_quarter = datetime.date(quarter_start.year + (quarter_start.month == 10), (quarter_start.month + 2) % 12 + 1, 1)
+    quarter_end = next_quarter - datetime.timedelta(days=1)
+    with database("planning") as db:
+        for code, limit in (("KD", 30_000_000), ("KTH", 20_000_000)):
+            if execute(db, "SELECT id FROM budgets WHERE department_id=%s AND category_id=%s AND end_on>=%s",
+                       (departments[code], purchase["id"], today.isoformat())).fetchone():
+                continue
+            execute(db, "INSERT INTO budgets(name,department_id,category_id,currency,limit_minor,start_on,end_on,threshold,created_by) "
+                        "VALUES(%s,%s,%s,'VND',%s,%s,%s,80,0)", (
+                            f"Mua sắm Q{(quarter_start.month - 1) // 3 + 1}/{quarter_start.year} - {code}",
+                            departments[code], purchase["id"], limit, quarter_start.isoformat(), quarter_end.isoformat()))
+
+
 def seed_demo_users():
     """Tạo tài khoản mẫu cho từng vai trò để chạy thử luồng xin và duyệt kinh phí."""
     from python.identity.main import seed_departments
@@ -141,6 +170,7 @@ def seed_demo_users():
                 email, name, password_hash(DEMO_PASSWORD), role, departments[code]))
     seed_demo_finance()
     seed_demo_recurring()
+    seed_demo_extras()
     print(f"Đã tạo tài khoản mẫu (mật khẩu {DEMO_PASSWORD}):")
     for email, name, role, code in DEMO_USERS:
         print(f"  {role:<10} {email:<28} {name} - {code}")
@@ -279,7 +309,7 @@ def main():
         with httpx.Client(timeout=15, trust_env=False) as client:
             while all(process.poll() is None for process in processes):
                 if not args.service and time.monotonic() >= next_check:
-                    for name, path in (("ledger", "/internal/dispatch"), ("recurring", "/internal/reminders/check")):
+                    for name, path in (("ledger", "/internal/dispatch"), ("recurring", "/internal/reminders/check"), ("planning", "/internal/requests/remind")):
                         if name not in names:
                             continue
                         port = PORT_BASE + NAMES.index(name)

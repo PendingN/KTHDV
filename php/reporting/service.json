@@ -27,12 +27,6 @@
       "method": "GET",
       "path": "/compare?start=2026-12-01&end=2026-12-31&previous_start=2026-11-01&previous_end=2026-11-30",
       "body": null
-    },
-    {
-      "label": "Xuất báo cáo CSV",
-      "method": "GET",
-      "path": "/reports.csv?start=2026-12-01&end=2026-12-31",
-      "body": null
     }
   ]
 }

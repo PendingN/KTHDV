@@ -11,7 +11,7 @@ COPY javascript/package.json javascript/package-lock.json ./javascript/
 RUN npm --prefix javascript ci --omit=dev
 
 COPY javascript ./javascript
-COPY giao_dien/admin.html giao_dien/user.html ./giao_dien/
+COPY giao_dien/admin.html ./giao_dien/
 COPY config.example.json ./config.example.json
 
 EXPOSE 8003 8004

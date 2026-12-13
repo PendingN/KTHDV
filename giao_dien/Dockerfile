@@ -6,7 +6,7 @@ ENV TZ=Asia/Ho_Chi_Minh \
     HOST=0.0.0.0 \
     ADMIN_PORT=8090
 
-COPY giao_dien/package.json giao_dien/main.js giao_dien/admin.html giao_dien/portal.html giao_dien/user.html ./
+COPY giao_dien/package.json giao_dien/main.js giao_dien/admin.html giao_dien/portal.html ./
 COPY giao_dien/vendor ./vendor
 
 EXPOSE 8090 3000

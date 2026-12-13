@@ -17,6 +17,7 @@ Nhân viên xin kinh phí, sếp duyệt, kế toán chi tiền. Hệ thống g�
 | Giám đốc | **Duyệt đề nghị** theo quy tắc mức tiền hoặc của trưởng phòng; xem tất cả và ảnh xác thực |
 | Kế toán trưởng | **Duyệt đề nghị**: ký các đơn mà quy tắc yêu cầu kế toán trưởng ký |
 | Kế toán | **Chi tiền**: số dư các quỹ, đơn chờ chi (chọn quỹ, chi qua Ledger), đơn chờ quyết toán (nhập số thực tế theo chứng từ) |
+| Kế toán, KT trưởng, Giám đốc, Trưởng phòng | **Báo cáo**: chi phí theo phòng tháng này so với tháng trước, ngân sách sắp vượt, đơn đã chi trong tháng |
 
 ```
 Người đề nghị gửi → 1 người duyệt (trưởng phòng hoặc giám đốc, theo mức tiền) → (Kế toán trưởng ký nếu quy tắc yêu cầu) → Kế toán chi tiền → Kế toán quyết toán
@@ -44,6 +45,21 @@ có cần kế toán trưởng ký không. Đơn dùng mức lớn nhất không
 triệu giám đốc duyệt; từ 50 triệu giám đốc duyệt và kế toán trưởng ký. Trưởng phòng tự xin thì lên giám đốc; giám đốc tự xin thì
 không cần người duyệt. Quy tắc áp cho đơn được lưu cùng đơn (`request_policy`), nên đổi quy tắc không ảnh hưởng đơn đã gửi.
 Giấy đề nghị A4 chỉ có các ô ký: người đề nghị, người duyệt, kế toán trưởng (nếu cần), kế toán.
+
+**Báo cáo và cảnh báo ngân sách** (tab **Báo cáo**): biểu đồ chi phí từng phòng tháng này so với tháng trước (Reporting
+`/compare`), tình hình ngân sách (Planning `/budgets/status`: đã chi theo Ledger cộng các đơn đang chờ chi, mức *Còn đủ / Sắp hết /
+Sẽ vượt*) và danh sách đơn đã chi trong tháng. Mỗi khi có đơn mới làm phòng chạm ngưỡng hoặc sẽ vượt ngân sách, trưởng phòng, kế toán
+trưởng và kế toán nhận thông báo (mỗi mức một lần). Trưởng phòng chỉ thấy phòng mình.
+
+**Xuất file**: chỗ nào in được thì tải được file. Giấy đề nghị và báo cáo có nút **In, Tải PDF, Tải Word, Tải Excel**; các danh
+sách (Tra cứu tất cả, Chờ chi tiền, Chờ quyết toán, Chi phí định kỳ, Đơn đã chi) có nút **Xuất Excel** theo đúng bộ lọc đang xem
+(Planning `/requests/export`, tối đa 5000 đơn, kèm người duyệt, người chi, ngày chi, ngày quyết toán). File .xlsx và .pdf được tạo
+ngay trong trình duyệt, không cần thư viện ngoài.
+
+**Đơn công tác nước ngoài bằng USD**: khi admin hoặc kế toán đã nhập tỷ giá USD/VND ở FX, ô Số tiền của loại *Công tác* có thêm lựa
+chọn VND / USD. Planning gọi FX `/convert` lúc gửi đơn, lưu đơn bằng VND (để duyệt, ngân sách, chi tiền như thường) và giữ số USD,
+tỷ giá, ngày tỷ giá ở bảng `request_fx`; giấy đề nghị ghi rõ "850,50 USD × tỷ giá 25.400 = 21.602.700 đ". Dữ liệu mẫu có sẵn tỷ
+giá 25.400 và ngân sách mua sắm quý cho phòng KD, KTH.
 
 ## Cài đặt
 
